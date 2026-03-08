@@ -1,0 +1,315 @@
+﻿from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+from .adapters import BaseUiAdapter, HmDriver2Adapter
+from .demo import build_mock_adapter
+from .graph_encoder import PureGraphEncoder
+from .graph_types import ActionCandidate, GraphEncodingConfig
+from .runtime_context import UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
+
+
+@dataclass(slots=True)
+class CollectorConfig:
+    output_dir: str = "trace_output"
+    max_traces: int = 3
+    max_steps_per_trace: int = 40
+    target_app: str | None = None
+    target_ability: str | None = None
+    save_ui_json_on_new_state: bool = True
+    save_screenshot_on_new_state: bool = False
+    screenshot_method: str = "snapshot_display"
+    settle_sleep_s: float = 0.3
+    stagnant_limit: int = 5
+    action_cooldown_s: float = 4.0
+    prefer_scroll_after_stagnation: bool = True
+    min_action_area: float = 48.0 * 48.0
+
+
+@dataclass(slots=True)
+class TraceSummary:
+    trace_id: int
+    steps: int
+    unique_states: int
+    effective_changes: int
+    stop_reason: str
+    target_app: str | None
+
+
+class CoverageHeuristicPolicy:
+    def __init__(self, target_app: str | None = None) -> None:
+        self.target_app = target_app
+        self.global_action_counts: Counter[str] = Counter()
+        self.global_state_action_counts: Counter[tuple[str, str]] = Counter()
+        self.last_action_time: dict[str, float] = {}
+
+    def choose_action(
+        self,
+        state: UiRuntimeState,
+        cooldown_s: float,
+        stagnation_steps: int,
+        prefer_scroll_after_stagnation: bool,
+        min_action_area: float,
+    ) -> int | None:
+        candidates: list[tuple[float, int]] = []
+        now = time.time()
+        for index, action in enumerate(state.observation.action_candidates):
+            if action.action_type == "back":
+                continue
+            if looks_like_ad_action(action, self.target_app):
+                continue
+            x1, y1, x2, y2 = action.bounds
+            area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            if action.action_type == "tap" and area < min_action_area:
+                continue
+            score = 0.0
+            action_key = action.metadata.get("action_key", action.signature)
+            score += 100.0 / (1 + self.global_action_counts[action_key])
+            score += 30.0 / (1 + self.global_state_action_counts[(state.observation.fingerprint, action_key)])
+            if action.action_type.startswith("scroll_"):
+                score += 20.0
+                if prefer_scroll_after_stagnation and stagnation_steps > 0:
+                    score += 12.0 * stagnation_steps
+            if action.metadata.get("bundle_name") and self.target_app and action.metadata.get("bundle_name") != self.target_app:
+                score -= 10000.0
+            last_ts = self.last_action_time.get(action_key)
+            if last_ts is not None and now - last_ts < cooldown_s:
+                score -= 80.0
+            if stagnation_steps == 0 and action.action_type.startswith("scroll_"):
+                score -= 5.0
+            if action.action_type == "tap":
+                score += 5.0
+            candidates.append((score, index))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        return candidates[0][1]
+
+    def update(self, state: UiRuntimeState, action: ActionCandidate) -> None:
+        action_key = action.metadata.get("action_key", action.signature)
+        self.global_action_counts[action_key] += 1
+        self.global_state_action_counts[(state.observation.fingerprint, action_key)] += 1
+        self.last_action_time[action_key] = time.time()
+
+
+class UiTraceCollector:
+    def __init__(
+        self,
+        adapter: BaseUiAdapter,
+        encoder: PureGraphEncoder,
+        config: CollectorConfig | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self.encoder = encoder
+        self.config = config or CollectorConfig()
+        self.policy = CoverageHeuristicPolicy(self.config.target_app)
+        self.change_detector = UiChangeDetector()
+        self.output_dir = Path(self.config.output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def collect(self) -> list[TraceSummary]:
+        summaries: list[TraceSummary] = []
+        for trace_id in range(self.config.max_traces):
+            summaries.append(self.collect_trace(trace_id))
+        return summaries
+
+    def collect_trace(self, trace_id: int) -> TraceSummary:
+        trace_dir = self.output_dir / f"trace_{trace_id:04d}"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        steps_path = trace_dir / "steps.jsonl"
+        screens_dir = trace_dir / "screens"
+        ui_dir = trace_dir / "ui"
+        screens_dir.mkdir(exist_ok=True)
+        ui_dir.mkdir(exist_ok=True)
+
+        self.adapter.reset()
+        self._ensure_target_app()
+        state = self._capture_state()
+        seen_states = {state.observation.fingerprint}
+        effective_changes = 0
+        stagnation_steps = 0
+        stop_reason = "max_steps"
+
+        with steps_path.open("w", encoding="utf-8") as handle:
+            for step in range(self.config.max_steps_per_trace):
+                action_index = self.policy.choose_action(
+                    state,
+                    cooldown_s=self.config.action_cooldown_s,
+                    stagnation_steps=stagnation_steps,
+                    prefer_scroll_after_stagnation=self.config.prefer_scroll_after_stagnation,
+                    min_action_area=self.config.min_action_area,
+                )
+                if action_index is None:
+                    stop_reason = "no_usable_actions"
+                    break
+                action = state.observation.action_candidates[action_index]
+                self.policy.update(state, action)
+                success = self.adapter.execute_action(action)
+                time.sleep(self.config.settle_sleep_s)
+                current_app_before_guard = self.adapter.current_app()
+                if self.config.target_app and current_app_before_guard not in {None, self.config.target_app}:
+                    stop_reason = "left_target_app"
+                    self._write_step(handle, trace_id, step, state, action, success, None, None, stop_reason)
+                    break
+                next_state = self._capture_state()
+                assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
+                if assessment.left_target_app:
+                    stop_reason = "left_target_app"
+                elif not success:
+                    stagnation_steps += 1
+                    if stagnation_steps >= self.config.stagnant_limit:
+                        stop_reason = "action_failed"
+                elif not assessment.effective_changed:
+                    stagnation_steps += 1
+                    if stagnation_steps >= self.config.stagnant_limit:
+                        stop_reason = "stagnant"
+                else:
+                    effective_changes += 1
+                    stagnation_steps = 0
+                    seen_states.add(next_state.observation.fingerprint)
+
+                screenshot_path = None
+                ui_path = None
+                if assessment.effective_changed and self.config.save_screenshot_on_new_state:
+                    screenshot_path = str(screens_dir / f"step_{step:04d}.png")
+                    screenshot_path = self.adapter.capture_screenshot(screenshot_path, method=self.config.screenshot_method)
+                if assessment.effective_changed and self.config.save_ui_json_on_new_state:
+                    ui_path = str(ui_dir / f"step_{step:04d}.json")
+                    Path(ui_path).write_text(json.dumps(next_state.hierarchy, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                self._write_step(handle, trace_id, step, state, action, success, next_state, assessment, stop_reason, screenshot_path, ui_path)
+                state = next_state
+                if stop_reason != "max_steps":
+                    break
+
+        return TraceSummary(
+            trace_id=trace_id,
+            steps=sum(1 for _ in steps_path.open("r", encoding="utf-8")),
+            unique_states=len(seen_states),
+            effective_changes=effective_changes,
+            stop_reason=stop_reason,
+            target_app=self.config.target_app,
+        )
+
+    def _capture_state(self) -> UiRuntimeState:
+        hierarchy = self.adapter.capture_hierarchy()
+        observation = self.encoder.encode(hierarchy, screen_size=self.adapter.screen_size())
+        return build_runtime_state(hierarchy, observation)
+
+    def _ensure_target_app(self) -> None:
+        if not self.config.target_app:
+            return
+        if self.adapter.current_app() == self.config.target_app:
+            return
+        self.adapter.activate_app(self.config.target_app, self.config.target_ability)
+
+    def _write_step(
+        self,
+        handle: Any,
+        trace_id: int,
+        step: int,
+        state: UiRuntimeState,
+        action: ActionCandidate,
+        success: bool,
+        next_state: UiRuntimeState | None,
+        assessment: Any,
+        stop_reason: str,
+        screenshot_path: str | None = None,
+        ui_path: str | None = None,
+    ) -> None:
+        payload = {
+            "trace_id": trace_id,
+            "step": step,
+            "timestamp": time.time(),
+            "app_before": state.context.bundle_name,
+            "page_before": state.context.page_path,
+            "fingerprint_before": state.observation.fingerprint,
+            "coarse_fingerprint_before": state.observation.coarse_fingerprint,
+            "action_type": action.action_type,
+            "action_key": action.metadata.get("action_key", action.signature),
+            "action_metadata": action.metadata,
+            "success": success,
+            "stop_reason": stop_reason,
+            "screenshot_path": screenshot_path,
+            "ui_path": ui_path,
+        }
+        if next_state is not None and assessment is not None:
+            payload.update(
+                {
+                    "app_after": next_state.context.bundle_name,
+                    "page_after": next_state.context.page_path,
+                    "fingerprint_after": next_state.observation.fingerprint,
+                    "coarse_fingerprint_after": next_state.observation.coarse_fingerprint,
+                    "raw_changed": assessment.raw_changed,
+                    "effective_changed": assessment.effective_changed,
+                    "change_reason": assessment.reason,
+                    "left_target_app": assessment.left_target_app,
+                    "action_jaccard": assessment.action_jaccard,
+                    "node_jaccard": assessment.node_jaccard,
+                    "new_action_count": assessment.new_action_count,
+                    "new_node_count": assessment.new_node_count,
+                }
+            )
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Collect offline UI traces")
+    parser.add_argument("--mode", choices=("mock", "device"), default="mock")
+    parser.add_argument("--bundle", help="Target HarmonyOS bundle name")
+    parser.add_argument("--ability", help="Target HarmonyOS ability name")
+    parser.add_argument("--width", type=int, default=1216)
+    parser.add_argument("--height", type=int, default=2688)
+    parser.add_argument("--traces", type=int, default=3)
+    parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--out", default="trace_output")
+    parser.add_argument("--save-ui-json", action="store_true")
+    parser.add_argument("--save-screenshot", action="store_true")
+    return parser
+
+
+def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
+    from hmdriver2.driver import Driver
+
+    driver = Driver()
+    return HmDriver2Adapter(
+        driver=driver,
+        screen_size=(args.width, args.height),
+        target_app=args.bundle,
+        target_ability=args.ability,
+    )
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    if args.mode == "device" and not args.bundle:
+        raise SystemExit("device mode requires --bundle")
+    encoder = PureGraphEncoder(GraphEncodingConfig(max_nodes=96, max_actions=24, include_back_action=False))
+    adapter: BaseUiAdapter = build_mock_adapter() if args.mode == "mock" else build_device_adapter(args)
+    collector = UiTraceCollector(
+        adapter,
+        encoder,
+        CollectorConfig(
+            output_dir=args.out,
+            max_traces=args.traces,
+            max_steps_per_trace=args.steps,
+            target_app=args.bundle,
+            target_ability=args.ability,
+            save_ui_json_on_new_state=args.save_ui_json,
+            save_screenshot_on_new_state=args.save_screenshot,
+        ),
+    )
+    summaries = collector.collect()
+    for summary in summaries:
+        print(asdict(summary))
+
+
+if __name__ == "__main__":
+    main()
+

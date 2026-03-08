@@ -10,6 +10,7 @@ import numpy as np
 from .adapters import BaseUiAdapter
 from .graph_encoder import PureGraphEncoder
 from .graph_types import GraphObservation
+from .runtime_context import UiChangeAssessment, UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
 
 
 @dataclass(slots=True)
@@ -23,7 +24,9 @@ class ExplorerConfig:
     unseen_action_bonus: float = 0.35
     new_transition_bonus: float = 0.6
     screen_change_bonus: float = 0.25
+    effective_change_bonus: float = 0.4
     stagnation_penalty: float = -0.4
+    ineffective_change_penalty: float = -0.3
     failure_penalty: float = -0.7
     back_penalty: float = -0.15
     dead_end_penalty: float = -0.2
@@ -34,6 +37,7 @@ class ExplorerConfig:
     target_app: str | None = None
     target_ability: str | None = None
     stop_on_back_only: bool = True
+    block_ad_actions: bool = True
 
 
 @dataclass(slots=True)
@@ -63,70 +67,87 @@ class OnlineGraphExplorer:
         self.transition_counts: Counter[tuple[str, str, str]] = Counter()
         self.total_steps = 0
         self.current_observation: GraphObservation | None = None
+        self.current_state: UiRuntimeState | None = None
         self.last_stop_reason: str | None = None
+        self.change_detector = UiChangeDetector()
+
+    def _capture_state(self) -> UiRuntimeState:
+        hierarchy = self.adapter.capture_hierarchy()
+        observation = self.encoder.encode(hierarchy, screen_size=self.adapter.screen_size())
+        return build_runtime_state(hierarchy, observation)
 
     def reset(self) -> GraphObservation:
         self.adapter.reset()
         self._ensure_target_app()
-        self.current_observation = self.encoder.encode(
-            self.adapter.capture_hierarchy(),
-            screen_size=self.adapter.screen_size(),
-        )
+        self.current_state = self._capture_state()
+        self.current_observation = self.current_state.observation
         self.last_stop_reason = None
         return self.current_observation
 
     def run(self, max_steps: int | None = None, reset: bool = True) -> list[StepRecord]:
-        observation = self.reset() if reset or self.current_observation is None else self.current_observation
+        if reset or self.current_state is None:
+            self.reset()
+        assert self.current_state is not None
+        state = self.current_state
         records: list[StepRecord] = []
         self.last_stop_reason = None
         for step_index in range(max_steps or self.config.max_steps):
-            action_count = int(observation.action_mask.sum())
+            action_count = int(state.observation.action_mask.sum())
             if action_count <= 0:
                 self.last_stop_reason = "no_actions"
                 break
-            candidate_indices = self._candidate_indices(observation)
+            candidate_indices = self._candidate_indices(state)
             if not candidate_indices:
                 self.last_stop_reason = "no_usable_actions"
                 break
-            if self.config.stop_on_back_only and self._is_back_only(observation, candidate_indices):
+            if self.config.stop_on_back_only and self._is_back_only(state, candidate_indices):
                 self.last_stop_reason = "back_only"
                 break
 
-            action_index, q_values = self._select_action(observation, candidate_indices)
-            action = observation.action_candidates[action_index]
-            feature = self._feature(observation, action_index)
+            action_index, q_values = self._select_action(state, candidate_indices)
+            action = state.observation.action_candidates[action_index]
+            feature = self._feature(state.observation, action_index)
             current_q = float(q_values[action_index])
             success = self.adapter.execute_action(action)
-            self._ensure_target_app()
-            next_observation = self.encoder.encode(
-                self.adapter.capture_hierarchy(),
-                screen_size=self.adapter.screen_size(),
-            )
-            reward = self._reward(observation, action_index, next_observation, success)
-            self._learn(feature, reward, next_observation)
+            current_app_after_action = self.adapter.current_app()
+            next_state = self._capture_state()
+            assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
+            if self.config.target_app and current_app_after_action not in {None, self.config.target_app}:
+                assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
+            reward = self._reward(state, action_index, next_state, success, assessment)
+            self._learn(feature, reward, next_state.observation)
             records.append(
                 StepRecord(
                     step=self.total_steps + step_index,
                     action_type=action.action_type,
                     action_key=action.metadata.get("action_key", action.signature),
                     reward=reward,
-                    changed=observation.fingerprint != next_observation.fingerprint,
+                    changed=assessment.effective_changed,
                     success=success,
-                    fingerprint=observation.fingerprint,
-                    next_fingerprint=next_observation.fingerprint,
+                    fingerprint=state.observation.fingerprint,
+                    next_fingerprint=next_state.observation.fingerprint,
                     q_value=current_q,
                     metadata={
                         "action_signature": action.signature,
-                        "node_count": next_observation.metadata["node_count"],
-                        "action_count": next_observation.metadata["action_count"],
-                        "current_app": self.adapter.current_app(),
-                        "available_actions": [a.metadata.get("action_key", a.signature) for a in observation.action_candidates],
+                        "node_count": next_state.observation.metadata["node_count"],
+                        "action_count": next_state.observation.metadata["action_count"],
+                        "current_app": next_state.context.bundle_name,
+                        "current_page": next_state.context.page_path,
+                        "raw_changed": assessment.raw_changed,
+                        "effective_changed": assessment.effective_changed,
+                        "change_reason": assessment.reason,
+                        "left_target_app": assessment.left_target_app,
+                        "available_actions": [a.metadata.get("action_key", a.signature) for a in state.observation.action_candidates],
                     },
                 )
             )
-            observation = next_observation
-            self.current_observation = next_observation
+            state = next_state
+            self.current_state = next_state
+            self.current_observation = next_state.observation
             self.epsilon = max(self.config.epsilon_end, self.epsilon * self.config.epsilon_decay)
+            if assessment.left_target_app:
+                self.last_stop_reason = "left_target_app"
+                break
         if self.last_stop_reason is None:
             self.last_stop_reason = "max_steps" if records else "no_steps"
         self.total_steps += len(records)
@@ -151,21 +172,24 @@ class OnlineGraphExplorer:
             return
         self.adapter.activate_app(self.config.target_app, self.config.target_ability)
 
-    def _candidate_indices(self, observation: GraphObservation) -> list[int]:
-        action_count = int(observation.action_mask.sum())
+    def _candidate_indices(self, state: UiRuntimeState) -> list[int]:
+        action_count = int(state.observation.action_mask.sum())
         indices = list(range(action_count))
-        non_back = [i for i in indices if observation.action_candidates[i].action_type != "back"]
-        if non_back:
-            return non_back
-        return indices
+        usable: list[int] = []
+        for index in indices:
+            action = state.observation.action_candidates[index]
+            if action.action_type == "back":
+                continue
+            if self.config.block_ad_actions and looks_like_ad_action(action, self.config.target_app):
+                continue
+            usable.append(index)
+        return usable or [index for index in indices if state.observation.action_candidates[index].action_type == "back"]
 
-    def _is_back_only(self, observation: GraphObservation, candidate_indices: list[int]) -> bool:
-        return bool(candidate_indices) and all(
-            observation.action_candidates[index].action_type == "back"
-            for index in candidate_indices
-        )
+    def _is_back_only(self, state: UiRuntimeState, candidate_indices: list[int]) -> bool:
+        return bool(candidate_indices) and all(state.observation.action_candidates[index].action_type == "back" for index in candidate_indices)
 
-    def _select_action(self, observation: GraphObservation, candidate_indices: list[int]) -> tuple[int, np.ndarray]:
+    def _select_action(self, state: UiRuntimeState, candidate_indices: list[int]) -> tuple[int, np.ndarray]:
+        observation = state.observation
         q_values = self._q_values(observation)
         if self.rng.random() < self.epsilon:
             return int(self.rng.choice(candidate_indices)), q_values
@@ -209,23 +233,35 @@ class OnlineGraphExplorer:
         interaction = state_vector[:size] * action_vector[:size]
         return np.concatenate([state_vector, action_vector, interaction]).astype(np.float32)
 
-    def _reward(self, observation: GraphObservation, action_index: int, next_observation: GraphObservation, success: bool) -> float:
+    def _reward(
+        self,
+        state: UiRuntimeState,
+        action_index: int,
+        next_state: UiRuntimeState,
+        success: bool,
+        assessment: UiChangeAssessment,
+    ) -> float:
+        observation = state.observation
         action = observation.action_candidates[action_index]
         action_key = action.metadata.get("action_key", action.signature)
         sa_key = (observation.fingerprint, action_key)
-        transition_key = (observation.fingerprint, action_key, next_observation.fingerprint)
+        transition_key = (observation.fingerprint, action_key, next_state.observation.fingerprint)
         reward = 0.0
-        reward += self.config.intrinsic_state_bonus / math.sqrt(self.state_visit_counts[next_observation.fingerprint] + 1)
+        reward += self.config.intrinsic_state_bonus / math.sqrt(self.state_visit_counts[next_state.observation.fingerprint] + 1)
         reward += self.config.unseen_action_bonus / math.sqrt(self.state_action_counts[sa_key] + 1)
         if self.transition_counts[transition_key] == 0:
             reward += self.config.new_transition_bonus
-        reward += self.config.screen_change_bonus if observation.fingerprint != next_observation.fingerprint else self.config.stagnation_penalty
+        if assessment.effective_changed:
+            reward += self.config.screen_change_bonus + self.config.effective_change_bonus
+        elif assessment.raw_changed:
+            reward += self.config.ineffective_change_penalty
+        else:
+            reward += self.config.stagnation_penalty
         reward += self.config.failure_penalty if not success else 0.0
         reward += self.config.back_penalty if action.action_type == "back" else 0.0
-        reward += self.config.dead_end_penalty if int(next_observation.action_mask.sum()) <= 0 else 0.0
-        if self.config.target_app and self.adapter.current_app() not in {None, self.config.target_app}:
-            reward += self.config.exit_target_app_penalty
-        self.state_visit_counts[next_observation.fingerprint] += 1
+        reward += self.config.dead_end_penalty if int(next_state.observation.action_mask.sum()) <= 0 else 0.0
+        reward += self.config.exit_target_app_penalty if assessment.left_target_app else 0.0
+        self.state_visit_counts[next_state.observation.fingerprint] += 1
         self.state_action_counts[sa_key] += 1
         self.transition_counts[transition_key] += 1
         return reward
@@ -237,3 +273,4 @@ class OnlineGraphExplorer:
         next_q_values = self._q_values(next_observation)
         target = reward + self.config.discount * (float(next_q_values.max()) if len(next_q_values) else 0.0)
         self.weights += self.config.learning_rate * (target - prediction) * feature
+

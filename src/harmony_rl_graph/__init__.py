@@ -7,6 +7,7 @@ from .graph_state import (
     PureGraphEncoder,
     UiNode,
 )
+from .runtime_context import HierarchyContext, UiChangeAssessment, UiChangeDetector, UiRuntimeState
 
 __all__ = [
     "ActionCandidate",
@@ -14,10 +15,14 @@ __all__ = [
     "ExplorerConfig",
     "GraphEncodingConfig",
     "GraphObservation",
+    "HierarchyContext",
     "HmDriver2Adapter",
     "MockUiAdapter",
     "OnlineGraphExplorer",
     "PureGraphEncoder",
     "StepRecord",
+    "UiChangeAssessment",
+    "UiChangeDetector",
     "UiNode",
+    "UiRuntimeState",
 ]

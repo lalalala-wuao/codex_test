@@ -33,7 +33,7 @@ class GraphEncodingConfig:
     max_actions_per_template: int = 2
     spatial_neighbors_per_direction: int = 1
     enable_input_action: bool = False
-    include_back_action: bool = False
+    include_back_action: bool = True
     text_input_value: str = "test"
 
 
@@ -58,6 +58,9 @@ class UiNode:
     checked: bool
     selected: bool
     focused: bool
+    bundle_name: str = ""
+    ability_name: str = ""
+    page_path: str = ""
     children_ids: tuple[int, ...] = ()
 
 
@@ -87,4 +90,3 @@ class GraphObservation:
     fingerprint: str
     coarse_fingerprint: str
     metadata: dict[str, Any]
-

@@ -1,70 +1,115 @@
-﻿# HarmonyOS UI Pure-Graph Exploration Demo
+﻿# HarmonyOS UI Graph Exploration And Trace Collection
 
-这个仓库实现了一个面向 `hmdriver2`/HarmonyOS UI 自动探索的最小可运行方案，重点解决两个问题：
+这个仓库现在同时提供两套可共存的能力：
 
-1. `dump_hierarchy()` 的 JSON 很大且噪声很多，如何压缩成强化学习可用、稳定、固定维度的状态输入。
-2. 没有离线数据时，如何在短时间内先跑出“单应用内自动游走探索”的 demo。
+- 在线探索 demo：面向单应用游走，用图状态 + 在线探索策略验证可行性。
+- 离线 UI trace 收集器：面向批量采集，用覆盖引导启发式策略把每一步 UI/action/change 落到 JSONL。
 
-核心思路：
+中文文档入口：
 
-- 输入只使用 UI 树，不依赖截图。
-- 把原始层级树压缩成一个“保留动作节点 + 祖先骨架 + 局部空间关系”的纯图状态。
-- 用稳定指纹和在线内在奖励驱动探索，不依赖离线日志。
-- 策略侧先用线性 Q-learning + 新颖度奖励跑 demo，后续可以无缝替换成 GNN-DQN / PPO。
-- 默认不启用全局 `back`，避免真实设备上退回桌面或进入无意义循环。
+- 技术报告（论文风格）： [technical_report_zh.md](D:/desktop/graduate/codex_test/docs/technical_report_zh.md)
+- 开发者快速上手： [developer_quickstart_zh.md](D:/desktop/graduate/codex_test/docs/developer_quickstart_zh.md)
+- 英文技术报告： [technical_report.md](D:/desktop/graduate/codex_test/docs/technical_report.md)
 
-## 目录
+两者共用：
 
-- `src/harmony_rl_graph/graph_state.py`
-  - 对外导出的图状态接口。
-- `src/harmony_rl_graph/graph_encoder.py`
-  - UI 树解析、图压缩、节点/动作特征、状态指纹。
-- `src/harmony_rl_graph/adapters.py`
-  - `hmdriver2` 适配器接口和 mock 适配器。
-- `src/harmony_rl_graph/explorer.py`
-  - 在线探索器，使用图状态和内在奖励更新 Q 值。
-- `src/harmony_rl_graph/demo.py`
-  - mock / device 双模式运行入口。
+- `graph_encoder.py`：UI 树压缩成稳定图状态。
+- `graph_utils.py`：HarmonyOS `attributes/children` 解析、上下文继承。
+- `runtime_context.py`：目标应用识别、有效变化判定、广告/系统动作过滤。
+- `adapters.py`：`hmdriver2` 和 mock 适配层。
 
-## 快速运行
+## 真实 `dump_hierarchy()` 适配
 
-运行 mock demo：
+当前代码已经适配你放入的 [data.json](D:/desktop/graduate/codex_test/docs/data.json) 这种结构：
 
-```bash
+- 根节点外包一层空 `attributes`
+- 真实属性在 `attributes`
+- `bundleName/abilityName/pagePath` 位于上层 root，再向子树继承
+- 可交互节点常见字段在 `id/key/accessibilityId`
+
+## 1. 在线探索 demo
+
+mock 模式：
+
+```powershell
 $env:PYTHONPATH="src"
 python -m harmony_rl_graph.demo --mode mock --steps 12
 ```
 
-运行真机 demo：
+真机模式：
 
-```bash
+```powershell
 $env:PYTHONPATH="src"
-python -m harmony_rl_graph.demo --mode device --bundle your.bundle.name --steps 20
+python -m harmony_rl_graph.demo --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 20
 ```
 
-如果你确实要允许全局返回键参与动作空间，再显式打开：
+说明：
 
-```bash
-$env:PYTHONPATH="src"
-python -m harmony_rl_graph.demo --mode device --bundle your.bundle.name --enable-back
-```
-
-运行测试：
-
-```bash
-pytest
-```
-
-## 为什么之前会一直 `back`
-
-真实设备上如果输出一直是 `back:global_back`，通常是两个原因之一：
-
-1. 没有指定目标应用，脚本可能根本不在你要探索的 app 里。
-2. `dump_hierarchy()` 的字段结构和解析器不匹配，导致可点击/可滚动节点一个都没识别出来，动作空间只剩下全局返回键。
-
-当前版本已经修复这两个点：
-
-- 真机模式必须传 `--bundle`。
-- 解析器支持从 `attributes/attrs/props` 这类嵌套字段里读属性。
 - 默认不启用全局 `back`。
-- 如果当前页面没有可用动作，会直接停在 `no_actions` 或 `back_only`，方便你定位问题。
+- 默认会过滤明显广告/系统动作。
+- action 后会判定是否发生“有效 UI 变化”，不再把纯噪声变化算成新页面。
+- 如果 action 后离开目标应用，会直接停止当前探索。
+
+## 2. 离线 UI trace 收集器
+
+mock 模式：
+
+```powershell
+$env:PYTHONPATH="src"
+python -m harmony_rl_graph.trace_collector --mode mock --traces 3 --steps 20 --out trace_output --save-ui-json
+```
+
+真机模式：
+
+```powershell
+$env:PYTHONPATH="src"
+python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --traces 10 --steps 30 --out trace_output --save-ui-json
+```
+
+输出结构：
+
+- `trace_output/trace_0000/steps.jsonl`
+- `trace_output/trace_0000/ui/step_0003.json`
+- `trace_output/trace_0000/screens/step_0003.png`（如果打开截图）
+
+每条 step 会记录：
+
+- 动作类型与动作 key
+- action 前后 app/page/fingerprint
+- `raw_changed`
+- `effective_changed`
+- `change_reason`
+- `left_target_app`
+- 可选的截图和原始 UI JSON 路径
+
+## 3. 有效变化判定
+
+当前不再只用 `fingerprint != next_fingerprint` 来判定变化，而是组合判断：
+
+- `bundleName` 是否变化
+- `pagePath` 是否变化
+- `coarse_fingerprint` 是否变化
+- 可执行 action 集合是否出现新增
+- 节点模板集合是否出现新增
+- `scroll` 后是否暴露出新的内容模板
+
+只有这些结构性变化满足条件时，才记为 `effective_changed=true`。
+
+## 4. 避免广告和跳转应用
+
+当前做了两层防护：
+
+1. 动作前过滤：
+   - 过滤明显广告关键词、系统视图关键词、太小的可点击区域。
+   - 如果节点继承到的 `bundleName` 不是目标应用，也会过滤。
+2. 动作后兜底：
+   - 检查当前前台 app / 新 UI 树中的主 bundle。
+   - 如果不是目标应用，直接结束当前 trace，并进入下一轮采集。
+
+## 5. 测试
+
+```powershell
+pytest -q
+```
+
+当前本地测试：`8 passed`

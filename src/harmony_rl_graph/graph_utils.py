@@ -1,10 +1,10 @@
 ﻿from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha1
 import math
 import re
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -18,6 +18,7 @@ _BOUNDS_RE = re.compile(
     r"\[?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]?"
 )
 _NESTED_CONTAINERS = ("attributes", "attrs", "attr", "properties", "props")
+_SYSTEM_BUNDLE_PREFIXES = ("com.ohos.", "ohos.")
 
 
 def locate_root(hierarchy: dict[str, Any] | list[Any]) -> dict[str, Any]:
@@ -62,6 +63,19 @@ def pick_children(raw_node: dict[str, Any]) -> list[Any]:
     return []
 
 
+def walk_raw_nodes(hierarchy: dict[str, Any] | list[Any]) -> Iterable[dict[str, Any]]:
+    root = locate_root(hierarchy)
+    stack: list[dict[str, Any]] = [root]
+    while stack:
+        raw_node = stack.pop()
+        if not isinstance(raw_node, dict):
+            continue
+        yield raw_node
+        for child in reversed(pick_children(raw_node)):
+            if isinstance(child, dict):
+                stack.append(child)
+
+
 def pick_string(raw_node: dict[str, Any], keys: tuple[str, ...], default: str = "") -> str:
     for key in keys:
         value = get_value(raw_node, key)
@@ -97,7 +111,12 @@ def normalize_box(x1: float, y1: float, x2: float, y2: float) -> tuple[float, fl
 
 
 def parse_bounds(raw_node: dict[str, Any]) -> tuple[float, float, float, float]:
-    for candidate in (get_value(raw_node, "bounds"), get_value(raw_node, "rect"), get_value(raw_node, "frame"), get_value(raw_node, "boundsInScreen")):
+    for candidate in (
+        get_value(raw_node, "bounds"),
+        get_value(raw_node, "rect"),
+        get_value(raw_node, "frame"),
+        get_value(raw_node, "boundsInScreen"),
+    ):
         if candidate is None:
             continue
         if isinstance(candidate, str):
@@ -126,12 +145,17 @@ def parse_bounds(raw_node: dict[str, Any]) -> tuple[float, float, float, float]:
 
 def flatten_hierarchy(hierarchy: dict[str, Any] | list[Any]) -> list[UiNode]:
     root = locate_root(hierarchy)
-    stack: list[tuple[dict[str, Any], int | None, int, int]] = [(root, None, 0, 0)]
+    stack: list[tuple[dict[str, Any], int | None, int, int, str, str, str]] = [
+        (root, None, 0, 0, "", "", "")
+    ]
     nodes: list[UiNode] = []
     child_map: dict[int | None, list[int]] = defaultdict(list)
     while stack:
-        raw_node, parent_id, depth, child_index = stack.pop()
+        raw_node, parent_id, depth, child_index, inherited_bundle, inherited_ability, inherited_page = stack.pop()
         node_id = len(nodes)
+        bundle_name = pick_string(raw_node, ("bundleName", "bundle_name", "packageName"), inherited_bundle)
+        ability_name = pick_string(raw_node, ("abilityName", "ability_name"), inherited_ability)
+        page_path = pick_string(raw_node, ("pagePath", "page_path", "routeName"), inherited_page)
         nodes.append(
             UiNode(
                 node_id=node_id,
@@ -153,12 +177,15 @@ def flatten_hierarchy(hierarchy: dict[str, Any] | list[Any]) -> list[UiNode]:
                 checked=pick_bool(raw_node, ("checked", "isChecked"), False),
                 selected=pick_bool(raw_node, ("selected", "isSelected"), False),
                 focused=pick_bool(raw_node, ("focused", "isFocused"), False),
+                bundle_name=bundle_name,
+                ability_name=ability_name,
+                page_path=page_path,
             )
         )
         child_map[parent_id].append(node_id)
         for next_child_index, child in reversed(list(enumerate(pick_children(raw_node)))):
             if isinstance(child, dict):
-                stack.append((child, node_id, depth + 1, next_child_index))
+                stack.append((child, node_id, depth + 1, next_child_index, bundle_name, ability_name, page_path))
     finalized: list[UiNode] = []
     for node in nodes:
         finalized.append(
@@ -182,6 +209,9 @@ def flatten_hierarchy(hierarchy: dict[str, Any] | list[Any]) -> list[UiNode]:
                 checked=node.checked,
                 selected=node.selected,
                 focused=node.focused,
+                bundle_name=node.bundle_name,
+                ability_name=node.ability_name,
+                page_path=node.page_path,
                 children_ids=tuple(child_map.get(node.node_id, ())),
             )
         )
@@ -238,6 +268,10 @@ def node_tokens(node: UiNode) -> list[str]:
     tokens.extend(f"rid:{t}" for t in tokenize(node.resource_id))
     tokens.extend(f"text:{t}" for t in tokenize(node.text))
     tokens.extend(f"desc:{t}" for t in tokenize(node.description))
+    if node.bundle_name:
+        tokens.append(f"bundle:{normalize_identifier(node.bundle_name)}")
+    if node.page_path:
+        tokens.append(f"page:{normalize_identifier(node.page_path)}")
     for flag_name, is_on in (("click", node.clickable), ("long", node.long_clickable), ("scroll", node.scrollable), ("edit", node.editable), ("check", node.checkable), ("leaf", not node.children_ids)):
         if is_on:
             tokens.append(f"flag:{flag_name}")
@@ -326,3 +360,12 @@ def ancestor_chain(nodes: list[UiNode], node_id: int) -> list[int]:
         chain.append(parent_id)
         parent_id = nodes[parent_id].parent_id
     return chain
+
+
+def choose_primary_value(counter: Counter[str]) -> str:
+    if not counter:
+        return ""
+    non_system = [(value, count) for value, count in counter.items() if not value.startswith(_SYSTEM_BUNDLE_PREFIXES)]
+    candidates = non_system or list(counter.items())
+    candidates.sort(key=lambda item: (-item[1], len(item[0]), item[0]))
+    return candidates[0][0]

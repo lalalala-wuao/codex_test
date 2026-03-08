@@ -73,12 +73,18 @@ class PureGraphEncoder:
 
         fingerprint = self._fingerprint(kept_nodes, edges, actions, coarse=False)
         coarse_fingerprint = self._fingerprint(kept_nodes, edges, actions, coarse=True)
+        bundle_names = sorted({node.bundle_name for node in kept_nodes if node.bundle_name})
+        page_paths = sorted({node.page_path for node in kept_nodes if node.page_path})
         metadata = {
             "screen_size": screen,
             "node_count": len(kept_nodes),
             "edge_count": min(len(edges), self.config.max_edges),
             "action_count": len(actions),
             "unique_action_keys": sorted({a.metadata.get("action_key", a.signature) for a in actions}),
+            "bundle_name": bundle_names[0] if bundle_names else "",
+            "page_path": page_paths[0] if page_paths else "",
+            "action_bundles": sorted({a.metadata.get("bundle_name", "") for a in actions if a.metadata.get("bundle_name", "")}),
+            "action_pages": sorted({a.metadata.get("page_path", "") for a in actions if a.metadata.get("page_path", "")}),
         }
         return GraphObservation(
             kept_nodes=kept_nodes,
@@ -153,6 +159,10 @@ class PureGraphEncoder:
             "priority": action_priority(node, action_type),
             "resource_id": node.resource_id,
             "text": normalize_text(node.text),
+            "bundle_name": node.bundle_name,
+            "ability_name": node.ability_name,
+            "page_path": node.page_path,
+            "class_name": node.class_name,
         }
         if action_type == "input_text":
             meta["text_value"] = self.config.text_input_value
@@ -280,4 +290,5 @@ class PureGraphEncoder:
             "actions": sorted(action.metadata.get("template_key" if coarse else "action_key", action.signature) for action in actions),
         }
         return sha1(json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
 

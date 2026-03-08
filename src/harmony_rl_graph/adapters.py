@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from .graph_types import ActionCandidate
+from .runtime_context import extract_hierarchy_context
 
 
 class BaseUiAdapter(ABC):
@@ -26,6 +27,9 @@ class BaseUiAdapter(ABC):
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
         return False
+
+    def capture_screenshot(self, path: str, method: str = "snapshot_display") -> str | None:
+        return None
 
     def reset(self) -> None:
         return None
@@ -83,12 +87,8 @@ class HmDriver2Adapter(BaseUiAdapter):
                 if isinstance(result, str) and result.strip():
                     return result.strip()
         hierarchy = self.capture_hierarchy()
-        if isinstance(hierarchy, dict):
-            for key in ("bundleName", "bundle_name", "packageName", "app", "application"):
-                value = hierarchy.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-        return None
+        context = extract_hierarchy_context(hierarchy)
+        return context.bundle_name or None
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
         for method_name in ("start_app", "launch_app", "app_start"):
@@ -103,6 +103,18 @@ class HmDriver2Adapter(BaseUiAdapter):
                     time.sleep(self.settle_time)
                     return True
         return False
+
+    def capture_screenshot(self, path: str, method: str = "snapshot_display") -> str | None:
+        try:
+            if hasattr(self.driver, "screenshot"):
+                result = self.driver.screenshot(path, method=method)
+                return path if result is None else result
+            if hasattr(self.driver, method):
+                result = getattr(self.driver, method)(path)
+                return path if result is None else result
+        except Exception:
+            return None
+        return None
 
     def execute_action(self, action: ActionCandidate) -> bool:
         success = False
@@ -204,6 +216,8 @@ class MockUiAdapter(BaseUiAdapter):
         start_state: str,
         screen_size: tuple[int, int] = (1080, 2400),
         app_id: str = "mock.app",
+        state_apps: dict[str, str] | None = None,
+        state_pages: dict[str, str] | None = None,
     ) -> None:
         self.states = states
         self.transitions = transitions
@@ -212,20 +226,28 @@ class MockUiAdapter(BaseUiAdapter):
         self.history: list[str] = []
         self._screen_size = screen_size
         self.app_id = app_id
+        self.state_apps = state_apps or {}
+        self.state_pages = state_pages or {}
 
     def capture_hierarchy(self) -> dict[str, Any]:
         payload = json.loads(json.dumps(self.states[self.current_state]))
-        payload["bundleName"] = self.app_id
+        payload["bundleName"] = self.state_apps.get(self.current_state, self.app_id)
+        if self.current_state in self.state_pages:
+            payload["pagePath"] = self.state_pages[self.current_state]
         return payload
+
+    def capture_screenshot(self, path: str, method: str = "snapshot_display") -> str | None:
+        return None
 
     def screen_size(self) -> tuple[int, int]:
         return self._screen_size
 
     def current_app(self) -> str | None:
-        return self.app_id
+        return self.state_apps.get(self.current_state, self.app_id)
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
-        if app_id != self.app_id:
+        current_allowed = {self.app_id, *self.state_apps.values()}
+        if app_id not in current_allowed:
             return False
         self.reset()
         return True
@@ -247,3 +269,5 @@ class MockUiAdapter(BaseUiAdapter):
     def reset(self) -> None:
         self.current_state = self.start_state
         self.history.clear()
+
+
