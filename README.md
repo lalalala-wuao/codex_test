@@ -8,6 +8,7 @@
 中文文档入口：
 
 - 技术报告（论文风格）： [technical_report_zh.md](D:/desktop/graduate/codex_test/docs/technical_report_zh.md)
+- 论文章节版： [technical_report_zh_chapters.md](D:/desktop/graduate/codex_test/docs/technical_report_zh_chapters.md)
 - 开发者快速上手： [developer_quickstart_zh.md](D:/desktop/graduate/codex_test/docs/developer_quickstart_zh.md)
 - 英文技术报告： [technical_report.md](D:/desktop/graduate/codex_test/docs/technical_report.md)
 
@@ -113,3 +114,4 @@ pytest -q
 ```
 
 当前本地测试：`8 passed`
+

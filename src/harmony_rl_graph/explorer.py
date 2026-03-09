@@ -10,7 +10,10 @@ import numpy as np
 from .adapters import BaseUiAdapter
 from .graph_encoder import PureGraphEncoder
 from .graph_types import GraphObservation
+from .logging_utils import get_logger
 from .runtime_context import UiChangeAssessment, UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
+
+logger = get_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -82,6 +85,13 @@ class OnlineGraphExplorer:
         self.current_state = self._capture_state()
         self.current_observation = self.current_state.observation
         self.last_stop_reason = None
+        logger.info(
+            "explorer reset app=%s page=%s fingerprint=%s actions=%d",
+            self.current_state.context.bundle_name,
+            self.current_state.context.page_path,
+            self.current_state.observation.fingerprint,
+            int(self.current_state.observation.action_mask.sum()),
+        )
         return self.current_observation
 
     def run(self, max_steps: int | None = None, reset: bool = True) -> list[StepRecord]:
@@ -91,23 +101,38 @@ class OnlineGraphExplorer:
         state = self.current_state
         records: list[StepRecord] = []
         self.last_stop_reason = None
-        for step_index in range(max_steps or self.config.max_steps):
+        limit = max_steps or self.config.max_steps
+        logger.info("explorer run start max_steps=%d target_app=%s", limit, self.config.target_app)
+        for step_index in range(limit):
             action_count = int(state.observation.action_mask.sum())
             if action_count <= 0:
                 self.last_stop_reason = "no_actions"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
             candidate_indices = self._candidate_indices(state)
             if not candidate_indices:
                 self.last_stop_reason = "no_usable_actions"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
             if self.config.stop_on_back_only and self._is_back_only(state, candidate_indices):
                 self.last_stop_reason = "back_only"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
 
             action_index, q_values = self._select_action(state, candidate_indices)
             action = state.observation.action_candidates[action_index]
+            action_key = action.metadata.get("action_key", action.signature)
             feature = self._feature(state.observation, action_index)
             current_q = float(q_values[action_index])
+            logger.info(
+                "explorer step=%d action=%s q=%.3f epsilon=%.3f app=%s page=%s",
+                self.total_steps + step_index,
+                action_key,
+                current_q,
+                self.epsilon,
+                state.context.bundle_name,
+                state.context.page_path,
+            )
             success = self.adapter.execute_action(action)
             current_app_after_action = self.adapter.current_app()
             next_state = self._capture_state()
@@ -116,11 +141,21 @@ class OnlineGraphExplorer:
                 assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
             reward = self._reward(state, action_index, next_state, success, assessment)
             self._learn(feature, reward, next_state.observation)
+            logger.info(
+                "explorer result step=%d success=%s effective_changed=%s reason=%s reward=%.2f next_app=%s next_page=%s",
+                self.total_steps + step_index,
+                success,
+                assessment.effective_changed,
+                assessment.reason,
+                reward,
+                next_state.context.bundle_name,
+                next_state.context.page_path,
+            )
             records.append(
                 StepRecord(
                     step=self.total_steps + step_index,
                     action_type=action.action_type,
-                    action_key=action.metadata.get("action_key", action.signature),
+                    action_key=action_key,
                     reward=reward,
                     changed=assessment.effective_changed,
                     success=success,
@@ -147,10 +182,12 @@ class OnlineGraphExplorer:
             self.epsilon = max(self.config.epsilon_end, self.epsilon * self.config.epsilon_decay)
             if assessment.left_target_app:
                 self.last_stop_reason = "left_target_app"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
         if self.last_stop_reason is None:
             self.last_stop_reason = "max_steps" if records else "no_steps"
         self.total_steps += len(records)
+        logger.info("explorer run finished steps=%d stop_reason=%s", len(records), self.last_stop_reason)
         return records
 
     def summary(self, records: list[StepRecord]) -> dict[str, Any]:
@@ -170,6 +207,7 @@ class OnlineGraphExplorer:
         current_app = self.adapter.current_app()
         if current_app == self.config.target_app:
             return
+        logger.info("current app is %s, reactivate target app %s", current_app, self.config.target_app)
         self.adapter.activate_app(self.config.target_app, self.config.target_ability)
 
     def _candidate_indices(self, state: UiRuntimeState) -> list[int]:
@@ -183,6 +221,13 @@ class OnlineGraphExplorer:
             if self.config.block_ad_actions and looks_like_ad_action(action, self.config.target_app):
                 continue
             usable.append(index)
+        logger.debug(
+            "candidate actions total=%d usable=%d app=%s page=%s",
+            action_count,
+            len(usable),
+            state.context.bundle_name,
+            state.context.page_path,
+        )
         return usable or [index for index in indices if state.observation.action_candidates[index].action_type == "back"]
 
     def _is_back_only(self, state: UiRuntimeState, candidate_indices: list[int]) -> bool:
@@ -192,7 +237,9 @@ class OnlineGraphExplorer:
         observation = state.observation
         q_values = self._q_values(observation)
         if self.rng.random() < self.epsilon:
-            return int(self.rng.choice(candidate_indices)), q_values
+            selected = int(self.rng.choice(candidate_indices))
+            logger.debug("epsilon exploration selected action=%s", observation.action_candidates[selected].metadata.get("action_key", observation.action_candidates[selected].signature))
+            return selected, q_values
 
         non_scroll = [i for i in candidate_indices if not observation.action_candidates[i].action_type.startswith("scroll_")]
         ranked_indices = non_scroll or candidate_indices
@@ -273,4 +320,3 @@ class OnlineGraphExplorer:
         next_q_values = self._q_values(next_observation)
         target = reward + self.config.discount * (float(next_q_values.max()) if len(next_q_values) else 0.0)
         self.weights += self.config.learning_rate * (target - prediction) * feature
-

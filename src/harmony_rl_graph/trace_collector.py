@@ -12,7 +12,10 @@ from .adapters import BaseUiAdapter, HmDriver2Adapter
 from .demo import build_mock_adapter
 from .graph_encoder import PureGraphEncoder
 from .graph_types import ActionCandidate, GraphEncodingConfig
+from .logging_utils import configure_logging, get_logger
 from .runtime_context import UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
+
+logger = get_logger("harmony_rl_graph.trace_collector")
 
 
 @dataclass(slots=True)
@@ -115,8 +118,16 @@ class UiTraceCollector:
 
     def collect(self) -> list[TraceSummary]:
         summaries: list[TraceSummary] = []
+        logger.info(
+            "collector start traces=%d steps_per_trace=%d target_app=%s output=%s",
+            self.config.max_traces,
+            self.config.max_steps_per_trace,
+            self.config.target_app,
+            self.output_dir,
+        )
         for trace_id in range(self.config.max_traces):
             summaries.append(self.collect_trace(trace_id))
+        logger.info("collector finished traces=%d", len(summaries))
         return summaries
 
     def collect_trace(self, trace_id: int) -> TraceSummary:
@@ -136,6 +147,14 @@ class UiTraceCollector:
         stagnation_steps = 0
         stop_reason = "max_steps"
 
+        logger.info(
+            "trace=%04d start app=%s page=%s fingerprint=%s actions=%d",
+            trace_id,
+            state.context.bundle_name,
+            state.context.page_path,
+            state.observation.fingerprint,
+            int(state.observation.action_mask.sum()),
+        )
         with steps_path.open("w", encoding="utf-8") as handle:
             for step in range(self.config.max_steps_per_trace):
                 action_index = self.policy.choose_action(
@@ -147,14 +166,31 @@ class UiTraceCollector:
                 )
                 if action_index is None:
                     stop_reason = "no_usable_actions"
+                    logger.info("trace=%04d stop step=%d reason=%s", trace_id, step, stop_reason)
                     break
                 action = state.observation.action_candidates[action_index]
+                action_key = action.metadata.get("action_key", action.signature)
+                logger.info(
+                    "trace=%04d step=%02d action=%s app=%s page=%s",
+                    trace_id,
+                    step,
+                    action_key,
+                    state.context.bundle_name,
+                    state.context.page_path,
+                )
                 self.policy.update(state, action)
                 success = self.adapter.execute_action(action)
                 time.sleep(self.config.settle_sleep_s)
                 current_app_before_guard = self.adapter.current_app()
                 if self.config.target_app and current_app_before_guard not in {None, self.config.target_app}:
                     stop_reason = "left_target_app"
+                    logger.warning(
+                        "trace=%04d step=%02d left target app before recapture current_app=%s target_app=%s",
+                        trace_id,
+                        step,
+                        current_app_before_guard,
+                        self.config.target_app,
+                    )
                     self._write_step(handle, trace_id, step, state, action, success, None, None, stop_reason)
                     break
                 next_state = self._capture_state()
@@ -183,12 +219,23 @@ class UiTraceCollector:
                     ui_path = str(ui_dir / f"step_{step:04d}.json")
                     Path(ui_path).write_text(json.dumps(next_state.hierarchy, ensure_ascii=False, indent=2), encoding="utf-8")
 
+                logger.info(
+                    "trace=%04d step=%02d success=%s effective_changed=%s reason=%s next_app=%s next_page=%s",
+                    trace_id,
+                    step,
+                    success,
+                    assessment.effective_changed,
+                    assessment.reason,
+                    next_state.context.bundle_name,
+                    next_state.context.page_path,
+                )
                 self._write_step(handle, trace_id, step, state, action, success, next_state, assessment, stop_reason, screenshot_path, ui_path)
                 state = next_state
                 if stop_reason != "max_steps":
+                    logger.info("trace=%04d stop step=%d reason=%s", trace_id, step, stop_reason)
                     break
 
-        return TraceSummary(
+        summary = TraceSummary(
             trace_id=trace_id,
             steps=sum(1 for _ in steps_path.open("r", encoding="utf-8")),
             unique_states=len(seen_states),
@@ -196,6 +243,8 @@ class UiTraceCollector:
             stop_reason=stop_reason,
             target_app=self.config.target_app,
         )
+        logger.info("trace=%04d summary=%s", trace_id, asdict(summary))
+        return summary
 
     def _capture_state(self) -> UiRuntimeState:
         hierarchy = self.adapter.capture_hierarchy()
@@ -205,8 +254,10 @@ class UiTraceCollector:
     def _ensure_target_app(self) -> None:
         if not self.config.target_app:
             return
-        if self.adapter.current_app() == self.config.target_app:
+        current_app = self.adapter.current_app()
+        if current_app == self.config.target_app:
             return
+        logger.info("collector reactivate target app current_app=%s target_app=%s", current_app, self.config.target_app)
         self.adapter.activate_app(self.config.target_app, self.config.target_ability)
 
     def _write_step(
@@ -271,6 +322,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default="trace_output")
     parser.add_argument("--save-ui-json", action="store_true")
     parser.add_argument("--save-screenshot", action="store_true")
+    parser.add_argument("--log-level", default="INFO", help="Python logging level")
     return parser
 
 
@@ -288,6 +340,7 @@ def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
+    configure_logging(args.log_level)
     if args.mode == "device" and not args.bundle:
         raise SystemExit("device mode requires --bundle")
     encoder = PureGraphEncoder(GraphEncodingConfig(max_nodes=96, max_actions=24, include_back_action=False))

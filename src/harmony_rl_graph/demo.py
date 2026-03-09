@@ -8,6 +8,9 @@ from .adapters import HmDriver2Adapter, MockUiAdapter
 from .explorer import ExplorerConfig, OnlineGraphExplorer
 from .graph_encoder import PureGraphEncoder
 from .graph_types import GraphEncodingConfig
+from .logging_utils import configure_logging, get_logger
+
+logger = get_logger("harmony_rl_graph.demo")
 
 
 def _node(
@@ -184,6 +187,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int, default=2688)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--enable-back", action="store_true", help="Include global back action")
+    parser.add_argument("--log-level", default="INFO", help="Python logging level")
     return parser
 
 
@@ -196,6 +200,12 @@ def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
         handler.setLevel(logging.WARNING)
 
     driver = Driver()
+    shell_probe = getattr(driver, "shell", None)
+    if callable(shell_probe):
+        try:
+            shell_probe()
+        except Exception as exc:
+            logger.debug("driver.shell probe failed: %s", exc)
     return HmDriver2Adapter(
         driver=driver,
         screen_size=(args.width, args.height),
@@ -206,9 +216,11 @@ def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
+    configure_logging(args.log_level)
     if args.mode == "device" and not args.bundle:
         raise SystemExit("device mode requires --bundle")
 
+    logger.info("demo start mode=%s bundle=%s ability=%s steps=%d", args.mode, args.bundle, args.ability, args.steps)
     encoder = PureGraphEncoder(
         GraphEncodingConfig(max_nodes=64, max_actions=16, include_back_action=args.enable_back)
     )
@@ -231,3 +243,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

@@ -6,7 +6,10 @@ import time
 from typing import Any
 
 from .graph_types import ActionCandidate
+from .logging_utils import get_logger
 from .runtime_context import extract_hierarchy_context
+
+logger = get_logger(__name__)
 
 
 class BaseUiAdapter(ABC):
@@ -45,6 +48,9 @@ class HmDriver2Adapter(BaseUiAdapter):
         text_input_value: str = "test",
         target_app: str | None = None,
         target_ability: str | None = None,
+        method_retry_count: int = 3,
+        method_retry_sleep_s: float = 0.5,
+        hierarchy_retry_count: int = 2,
     ) -> None:
         self.driver = driver
         self._screen_size = screen_size
@@ -53,12 +59,31 @@ class HmDriver2Adapter(BaseUiAdapter):
         self.text_input_value = text_input_value
         self.target_app = target_app
         self.target_ability = target_ability
+        self.method_retry_count = max(1, int(method_retry_count))
+        self.method_retry_sleep_s = max(0.0, method_retry_sleep_s)
+        self.hierarchy_retry_count = max(1, int(hierarchy_retry_count))
 
     def capture_hierarchy(self) -> dict[str, Any] | list[Any]:
-        hierarchy = self.driver.dump_hierarchy()
-        if isinstance(hierarchy, (dict, list)):
-            return hierarchy
-        raise TypeError("driver.dump_hierarchy() must return dict or list")
+        last_error: Exception | None = None
+        for attempt in range(1, self.hierarchy_retry_count + 1):
+            try:
+                hierarchy = self.driver.dump_hierarchy()
+                if isinstance(hierarchy, (dict, list)):
+                    logger.debug("captured hierarchy on attempt=%d", attempt)
+                    return hierarchy
+                raise TypeError("driver.dump_hierarchy() must return dict or list")
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "dump_hierarchy failed on attempt %d/%d: %s",
+                    attempt,
+                    self.hierarchy_retry_count,
+                    exc,
+                )
+                if attempt < self.hierarchy_retry_count:
+                    time.sleep(self.method_retry_sleep_s)
+        assert last_error is not None
+        raise last_error
 
     def screen_size(self) -> tuple[int, int]:
         if self._screen_size is not None:
@@ -83,7 +108,11 @@ class HmDriver2Adapter(BaseUiAdapter):
             if isinstance(value, str) and value.strip():
                 return value.strip()
             if callable(value):
-                result = value()
+                try:
+                    result = value()
+                except Exception as exc:
+                    logger.debug("current app probe via %s failed: %s", attr_name, exc)
+                    continue
                 if isinstance(result, str) and result.strip():
                     return result.strip()
         hierarchy = self.capture_hierarchy()
@@ -91,17 +120,17 @@ class HmDriver2Adapter(BaseUiAdapter):
         return context.bundle_name or None
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
+        logger.info("activating target app bundle=%s ability=%s", app_id, ability_name)
         for method_name in ("start_app", "launch_app", "app_start"):
-            if hasattr(self.driver, method_name):
-                getattr(self.driver, method_name)(app_id)
+            if self._call_driver_method(method_name, (app_id,)):
                 time.sleep(self.settle_time)
                 return True
         if ability_name:
             for method_name in ("start_ability", "launch_ability"):
-                if hasattr(self.driver, method_name):
-                    getattr(self.driver, method_name)(app_id, ability_name)
+                if self._call_driver_method(method_name, (app_id, ability_name)):
                     time.sleep(self.settle_time)
                     return True
+        logger.warning("failed to activate target app bundle=%s ability=%s", app_id, ability_name)
         return False
 
     def capture_screenshot(self, path: str, method: str = "snapshot_display") -> str | None:
@@ -112,11 +141,14 @@ class HmDriver2Adapter(BaseUiAdapter):
             if hasattr(self.driver, method):
                 result = getattr(self.driver, method)(path)
                 return path if result is None else result
-        except Exception:
+        except Exception as exc:
+            logger.warning("capture_screenshot failed for %s: %s", path, exc)
             return None
         return None
 
     def execute_action(self, action: ActionCandidate) -> bool:
+        action_key = action.metadata.get("action_key", action.signature)
+        logger.info("executing action=%s type=%s", action_key, action.action_type)
         success = False
         if action.action_type == "tap":
             success = self._click(action.center)
@@ -128,6 +160,7 @@ class HmDriver2Adapter(BaseUiAdapter):
             success = self._back()
         elif action.action_type == "input_text":
             success = self._input_text(action)
+        logger.info("action=%s success=%s", action_key, success)
         if success:
             time.sleep(self.settle_time)
         return success
@@ -140,10 +173,7 @@ class HmDriver2Adapter(BaseUiAdapter):
         x, y = (int(round(point[0])), int(round(point[1])))
         if self._try_methods(("long_click", "longClick", "long_press"), (x, y)):
             return True
-        if hasattr(self.driver, "press"):
-            self.driver.press(x, y, self.swipe_duration)
-            return True
-        return False
+        return self._call_driver_method("press", (x, y, self.swipe_duration))
 
     def _swipe(self, bounds: tuple[float, float, float, float], direction: str) -> bool:
         x1, y1, x2, y2 = bounds
@@ -159,36 +189,57 @@ class HmDriver2Adapter(BaseUiAdapter):
             start, end = (cx - dx, cy), (cx + dx, cy)
         else:
             start, end = (cx + dx, cy), (cx - dx, cy)
-        if hasattr(self.driver, "swipe"):
-            self.driver.swipe(*start, *end, self.swipe_duration)
-            return True
-        return False
+        return self._call_driver_method("swipe", (*start, *end, self.swipe_duration))
 
     def _back(self) -> bool:
         if self._try_methods(("back", "go_back"), tuple()):
             return True
-        if hasattr(self.driver, "keyevent"):
-            self.driver.keyevent("BACK")
+        if self._call_driver_method("keyevent", ("BACK",)):
             return True
-        if hasattr(self.driver, "press_key"):
-            self.driver.press_key("BACK")
-            return True
-        return False
+        return self._call_driver_method("press_key", ("BACK",))
 
     def _input_text(self, action: ActionCandidate) -> bool:
         clicked = self._click(action.center)
         text_value = action.metadata.get("text_value", self.text_input_value)
-        for method_name in ("input_text", "set_text", "send_keys"):
-            if hasattr(self.driver, method_name):
-                getattr(self.driver, method_name)(text_value)
-                return True
+        if self._try_methods(("input_text", "set_text", "send_keys"), (text_value,)):
+            return True
         return clicked
 
     def _try_methods(self, method_names: tuple[str, ...], args: tuple[Any, ...]) -> bool:
         for method_name in method_names:
-            if hasattr(self.driver, method_name):
-                getattr(self.driver, method_name)(*args)
+            if self._call_driver_method(method_name, args):
                 return True
+        return False
+
+    def _call_driver_method(
+        self,
+        method_name: str,
+        args: tuple[Any, ...],
+        retry_count: int | None = None,
+        retry_sleep_s: float | None = None,
+    ) -> bool:
+        method = getattr(self.driver, method_name, None)
+        if not callable(method):
+            return False
+        retries = max(1, retry_count or self.method_retry_count)
+        sleep_s = self.method_retry_sleep_s if retry_sleep_s is None else max(0.0, retry_sleep_s)
+        for attempt in range(1, retries + 1):
+            try:
+                method(*args)
+                if attempt > 1:
+                    logger.info("driver method %s recovered on attempt %d/%d", method_name, attempt, retries)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "driver method %s failed on attempt %d/%d: %s",
+                    method_name,
+                    attempt,
+                    retries,
+                    exc,
+                )
+                if attempt < retries:
+                    time.sleep(sleep_s)
+        logger.error("driver method %s exhausted retries", method_name)
         return False
 
     def _parse_screen_size(self, value: Any) -> tuple[int, int] | None:
@@ -205,6 +256,7 @@ class HmDriver2Adapter(BaseUiAdapter):
 
     def reset(self) -> None:
         if self.target_app:
+            logger.info("reset adapter to target app bundle=%s ability=%s", self.target_app, self.target_ability)
             self.activate_app(self.target_app, self.target_ability)
 
 
@@ -269,5 +321,4 @@ class MockUiAdapter(BaseUiAdapter):
     def reset(self) -> None:
         self.current_state = self.start_state
         self.history.clear()
-
 
