@@ -115,3 +115,31 @@ pytest -q
 
 当前本地测试：`8 passed`
 
+
+## 6. JSON 配置
+
+`demo` 和 `trace_collector` 都支持把当前运行参数保存成 JSON，并在下次直接加载。
+
+保存一份 demo 配置：
+
+```powershell
+$env:PYTHONPATH="src"
+python -m harmony_rl_graph.demo --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 20 --save-config configs/demo.device.json
+```
+
+下次直接加载：
+
+```powershell
+$env:PYTHONPATH="src"
+python -m harmony_rl_graph.demo --config configs/demo.device.json
+```
+
+离线采集器同理：
+
+```powershell
+$env:PYTHONPATH="src"
+python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --traces 10 --steps 30 --out trace_output --save-ui-json --save-config configs/collector.device.json
+python -m harmony_rl_graph.trace_collector --config configs/collector.device.json
+```
+
+如果同时提供 `--config` 和命令行参数，则命令行参数优先，会覆盖 JSON 中的同名字段。

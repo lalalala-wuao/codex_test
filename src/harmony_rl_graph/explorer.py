@@ -41,6 +41,10 @@ class ExplorerConfig:
     target_ability: str | None = None
     stop_on_back_only: bool = True
     block_ad_actions: bool = True
+    always_allow_back: bool = False
+    backtrack_on_dead_end: bool = True
+    backtrack_stagnation_threshold: int = 2
+    backtrack_failure_threshold: int = 2
 
 
 @dataclass(slots=True)
@@ -102,6 +106,9 @@ class OnlineGraphExplorer:
         records: list[StepRecord] = []
         self.last_stop_reason = None
         limit = max_steps or self.config.max_steps
+        stagnation_steps = 0
+        failure_steps = 0
+        ineffective_back_only_steps = 0
         logger.info("explorer run start max_steps=%d target_app=%s", limit, self.config.target_app)
         for step_index in range(limit):
             action_count = int(state.observation.action_mask.sum())
@@ -109,29 +116,31 @@ class OnlineGraphExplorer:
                 self.last_stop_reason = "no_actions"
                 logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
-            candidate_indices = self._candidate_indices(state)
+            candidate_indices = self._candidate_indices(state, stagnation_steps, failure_steps)
             if not candidate_indices:
                 self.last_stop_reason = "no_usable_actions"
                 logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
-            if self.config.stop_on_back_only and self._is_back_only(state, candidate_indices):
+            if self.config.stop_on_back_only and self._is_back_only(state, candidate_indices) and ineffective_back_only_steps >= 1:
                 self.last_stop_reason = "back_only"
                 logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
 
-            action_index, q_values = self._select_action(state, candidate_indices)
+            action_index, q_values = self._select_action(state, candidate_indices, stagnation_steps, failure_steps)
             action = state.observation.action_candidates[action_index]
             action_key = action.metadata.get("action_key", action.signature)
             feature = self._feature(state.observation, action_index)
             current_q = float(q_values[action_index])
             logger.info(
-                "explorer step=%d action=%s q=%.3f epsilon=%.3f app=%s page=%s",
+                "explorer step=%d action=%s q=%.3f epsilon=%.3f app=%s page=%s stagnation=%d failures=%d",
                 self.total_steps + step_index,
                 action_key,
                 current_q,
                 self.epsilon,
                 state.context.bundle_name,
                 state.context.page_path,
+                stagnation_steps,
+                failure_steps,
             )
             success = self.adapter.execute_action(action)
             current_app_after_action = self.adapter.current_app()
@@ -141,8 +150,18 @@ class OnlineGraphExplorer:
                 assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
             reward = self._reward(state, action_index, next_state, success, assessment)
             self._learn(feature, reward, next_state.observation)
+            if assessment.effective_changed:
+                stagnation_steps = 0
+                failure_steps = 0
+            else:
+                stagnation_steps += 1
+                failure_steps = failure_steps + 1 if not success else 0
+            if action.action_type == "back" and not assessment.effective_changed:
+                ineffective_back_only_steps += 1
+            else:
+                ineffective_back_only_steps = 0
             logger.info(
-                "explorer result step=%d success=%s effective_changed=%s reason=%s reward=%.2f next_app=%s next_page=%s",
+                "explorer result step=%d success=%s effective_changed=%s reason=%s reward=%.2f next_app=%s next_page=%s next_stagnation=%d next_failures=%d",
                 self.total_steps + step_index,
                 success,
                 assessment.effective_changed,
@@ -150,6 +169,8 @@ class OnlineGraphExplorer:
                 reward,
                 next_state.context.bundle_name,
                 next_state.context.page_path,
+                stagnation_steps,
+                failure_steps,
             )
             records.append(
                 StepRecord(
@@ -173,6 +194,8 @@ class OnlineGraphExplorer:
                         "change_reason": assessment.reason,
                         "left_target_app": assessment.left_target_app,
                         "available_actions": [a.metadata.get("action_key", a.signature) for a in state.observation.action_candidates],
+                        "stagnation_steps": stagnation_steps,
+                        "failure_steps": failure_steps,
                     },
                 )
             )
@@ -210,30 +233,59 @@ class OnlineGraphExplorer:
         logger.info("current app is %s, reactivate target app %s", current_app, self.config.target_app)
         self.adapter.activate_app(self.config.target_app, self.config.target_ability)
 
-    def _candidate_indices(self, state: UiRuntimeState) -> list[int]:
+    def _candidate_indices(self, state: UiRuntimeState, stagnation_steps: int, failure_steps: int) -> list[int]:
         action_count = int(state.observation.action_mask.sum())
         indices = list(range(action_count))
         usable: list[int] = []
+        back_indices: list[int] = []
         for index in indices:
             action = state.observation.action_candidates[index]
             if action.action_type == "back":
+                back_indices.append(index)
                 continue
             if self.config.block_ad_actions and looks_like_ad_action(action, self.config.target_app):
                 continue
             usable.append(index)
+        allow_back = self._should_allow_back(usable, back_indices, stagnation_steps, failure_steps)
+        if allow_back and back_indices:
+            if not usable or stagnation_steps >= self.config.backtrack_stagnation_threshold or failure_steps >= self.config.backtrack_failure_threshold:
+                logger.info(
+                    "allowing forced backtracking app=%s page=%s usable=%d stagnation=%d failures=%d",
+                    state.context.bundle_name,
+                    state.context.page_path,
+                    len(usable),
+                    stagnation_steps,
+                    failure_steps,
+                )
+                return back_indices
+            return usable + back_indices
         logger.debug(
-            "candidate actions total=%d usable=%d app=%s page=%s",
+            "candidate actions total=%d usable=%d back=%d app=%s page=%s",
             action_count,
             len(usable),
+            len(back_indices),
             state.context.bundle_name,
             state.context.page_path,
         )
-        return usable or [index for index in indices if state.observation.action_candidates[index].action_type == "back"]
+        return usable
+
+    def _should_allow_back(self, usable: list[int], back_indices: list[int], stagnation_steps: int, failure_steps: int) -> bool:
+        if not back_indices:
+            return False
+        if self.config.always_allow_back:
+            return True
+        if self.config.backtrack_on_dead_end and not usable:
+            return True
+        if stagnation_steps >= self.config.backtrack_stagnation_threshold:
+            return True
+        if failure_steps >= self.config.backtrack_failure_threshold:
+            return True
+        return False
 
     def _is_back_only(self, state: UiRuntimeState, candidate_indices: list[int]) -> bool:
         return bool(candidate_indices) and all(state.observation.action_candidates[index].action_type == "back" for index in candidate_indices)
 
-    def _select_action(self, state: UiRuntimeState, candidate_indices: list[int]) -> tuple[int, np.ndarray]:
+    def _select_action(self, state: UiRuntimeState, candidate_indices: list[int], stagnation_steps: int, failure_steps: int) -> tuple[int, np.ndarray]:
         observation = state.observation
         q_values = self._q_values(observation)
         if self.rng.random() < self.epsilon:
@@ -241,8 +293,14 @@ class OnlineGraphExplorer:
             logger.debug("epsilon exploration selected action=%s", observation.action_candidates[selected].metadata.get("action_key", observation.action_candidates[selected].signature))
             return selected, q_values
 
-        non_scroll = [i for i in candidate_indices if not observation.action_candidates[i].action_type.startswith("scroll_")]
-        ranked_indices = non_scroll or candidate_indices
+        back_indices = [i for i in candidate_indices if observation.action_candidates[i].action_type == "back"]
+        non_back = [i for i in candidate_indices if observation.action_candidates[i].action_type != "back"]
+        if back_indices and (not non_back or stagnation_steps >= self.config.backtrack_stagnation_threshold or failure_steps >= self.config.backtrack_failure_threshold):
+            return back_indices[0], q_values
+
+        ranked_indices = non_back or candidate_indices
+        non_scroll = [i for i in ranked_indices if not observation.action_candidates[i].action_type.startswith("scroll_")]
+        ranked_indices = non_scroll or ranked_indices
         untried = [
             i for i in ranked_indices
             if self.state_action_counts[(observation.fingerprint, observation.action_candidates[i].metadata.get("action_key", observation.action_candidates[i].signature))] == 0

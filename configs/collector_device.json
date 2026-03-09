@@ -1,0 +1,13 @@
+{
+  "mode": "device",
+  "bundle": "com.baidu.baiduapp",
+  "ability": null,
+  "width": 1216,
+  "height": 2688,
+  "traces": 1,
+  "steps": 3,
+  "out": "trace_output",
+  "save_ui_json": true,
+  "save_screenshot": false,
+  "log_level": "INFO"
+}

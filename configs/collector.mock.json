@@ -1,0 +1,13 @@
+{
+  "mode": "mock",
+  "bundle": null,
+  "ability": null,
+  "width": 1216,
+  "height": 2688,
+  "traces": 1,
+  "steps": 2,
+  "out": "trace_output_cfg",
+  "save_ui_json": false,
+  "save_screenshot": false,
+  "log_level": "INFO"
+}

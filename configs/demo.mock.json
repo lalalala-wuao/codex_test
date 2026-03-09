@@ -1,0 +1,10 @@
+{
+  "mode": "mock",
+  "bundle": null,
+  "ability": null,
+  "width": 1216,
+  "height": 2688,
+  "steps": 2,
+  "enable_back": false,
+  "log_level": "INFO"
+}

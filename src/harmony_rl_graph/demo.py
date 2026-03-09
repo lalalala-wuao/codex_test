@@ -5,10 +5,11 @@ import logging
 from typing import Any
 
 from .adapters import HmDriver2Adapter, MockUiAdapter
+from .config_utils import parse_args_with_json_config, save_args_to_json
 from .explorer import ExplorerConfig, OnlineGraphExplorer
 from .graph_encoder import PureGraphEncoder
 from .graph_types import GraphEncodingConfig
-from .logging_utils import configure_logging, get_logger
+from .logging_utils import configure_logging, get_logger, silence_logger_tree
 
 logger = get_logger("harmony_rl_graph.demo")
 
@@ -180,13 +181,15 @@ def build_mock_adapter() -> MockUiAdapter:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="HarmonyOS graph exploration demo")
+    parser.add_argument("--config", help="Load runtime config from JSON file")
+    parser.add_argument("--save-config", help="Save resolved runtime config to JSON file")
     parser.add_argument("--mode", choices=("mock", "device"), default="mock")
     parser.add_argument("--bundle", help="Target HarmonyOS bundle name for device mode")
     parser.add_argument("--ability", help="Target ability name for device mode")
     parser.add_argument("--width", type=int, default=1216)
     parser.add_argument("--height", type=int, default=2688)
     parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--enable-back", action="store_true", help="Include global back action")
+    parser.add_argument("--enable-back", action="store_true", help="Always allow global back instead of conditional backtracking")
     parser.add_argument("--log-level", default="INFO", help="Python logging level")
     return parser
 
@@ -194,11 +197,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
     from hmdriver2.driver import Driver
 
-    hm_logger = logging.getLogger("hmdriver2")
-    hm_logger.setLevel(logging.WARNING)
-    for handler in hm_logger.handlers:
-        handler.setLevel(logging.WARNING)
-
+    silence_logger_tree("hmdriver2")
+    logging.getLogger("hmdriver2").disabled = False
     driver = Driver()
     shell_probe = getattr(driver, "shell", None)
     if callable(shell_probe):
@@ -215,20 +215,23 @@ def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
+    args = parse_args_with_json_config(build_arg_parser())
     configure_logging(args.log_level)
+    if args.save_config:
+        saved_path = save_args_to_json(args, args.save_config)
+        logger.info("saved demo config to %s", saved_path)
     if args.mode == "device" and not args.bundle:
         raise SystemExit("device mode requires --bundle")
 
     logger.info("demo start mode=%s bundle=%s ability=%s steps=%d", args.mode, args.bundle, args.ability, args.steps)
     encoder = PureGraphEncoder(
-        GraphEncodingConfig(max_nodes=64, max_actions=16, include_back_action=args.enable_back)
+        GraphEncodingConfig(max_nodes=64, max_actions=16, include_back_action=True)
     )
     adapter = build_mock_adapter() if args.mode == "mock" else build_device_adapter(args)
     explorer = OnlineGraphExplorer(
         adapter,
         encoder,
-        ExplorerConfig(max_steps=args.steps, seed=11, target_app=args.bundle, target_ability=args.ability),
+        ExplorerConfig(max_steps=args.steps, seed=11, target_app=args.bundle, target_ability=args.ability, always_allow_back=args.enable_back),
     )
     records = explorer.run(max_steps=args.steps)
     for record in records:
@@ -243,4 +246,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 

@@ -9,10 +9,11 @@ import time
 from typing import Any
 
 from .adapters import BaseUiAdapter, HmDriver2Adapter
+from .config_utils import parse_args_with_json_config, save_args_to_json
 from .demo import build_mock_adapter
 from .graph_encoder import PureGraphEncoder
 from .graph_types import ActionCandidate, GraphEncodingConfig
-from .logging_utils import configure_logging, get_logger
+from .logging_utils import configure_logging, get_logger, silence_logger_tree
 from .runtime_context import UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
 
 logger = get_logger("harmony_rl_graph.trace_collector")
@@ -33,6 +34,9 @@ class CollectorConfig:
     action_cooldown_s: float = 4.0
     prefer_scroll_after_stagnation: bool = True
     min_action_area: float = 48.0 * 48.0
+    allow_backtrack: bool = True
+    backtrack_stagnation_threshold: int = 2
+    backtrack_failure_threshold: int = 2
 
 
 @dataclass(slots=True)
@@ -57,13 +61,22 @@ class CoverageHeuristicPolicy:
         state: UiRuntimeState,
         cooldown_s: float,
         stagnation_steps: int,
+        failure_steps: int,
         prefer_scroll_after_stagnation: bool,
         min_action_area: float,
+        allow_backtrack: bool,
+        backtrack_stagnation_threshold: int,
+        backtrack_failure_threshold: int,
     ) -> int | None:
         candidates: list[tuple[float, int]] = []
+        back_candidates: list[tuple[float, int]] = []
         now = time.time()
         for index, action in enumerate(state.observation.action_candidates):
+            action_key = action.metadata.get("action_key", action.signature)
             if action.action_type == "back":
+                if allow_backtrack and (stagnation_steps >= backtrack_stagnation_threshold or failure_steps >= backtrack_failure_threshold):
+                    score = 1000.0 + 10.0 * stagnation_steps + 15.0 * failure_steps
+                    back_candidates.append((score, index))
                 continue
             if looks_like_ad_action(action, self.target_app):
                 continue
@@ -72,7 +85,6 @@ class CoverageHeuristicPolicy:
             if action.action_type == "tap" and area < min_action_area:
                 continue
             score = 0.0
-            action_key = action.metadata.get("action_key", action.signature)
             score += 100.0 / (1 + self.global_action_counts[action_key])
             score += 30.0 / (1 + self.global_state_action_counts[(state.observation.fingerprint, action_key)])
             if action.action_type.startswith("scroll_"):
@@ -90,7 +102,13 @@ class CoverageHeuristicPolicy:
                 score += 5.0
             candidates.append((score, index))
         if not candidates:
+            if allow_backtrack and back_candidates:
+                back_candidates.sort(key=lambda item: (-item[0], item[1]))
+                return back_candidates[0][1]
             return None
+        if back_candidates:
+            back_candidates.sort(key=lambda item: (-item[0], item[1]))
+            return back_candidates[0][1]
         candidates.sort(key=lambda item: (-item[0], item[1]))
         return candidates[0][1]
 
@@ -145,6 +163,7 @@ class UiTraceCollector:
         seen_states = {state.observation.fingerprint}
         effective_changes = 0
         stagnation_steps = 0
+        failure_steps = 0
         stop_reason = "max_steps"
 
         logger.info(
@@ -161,8 +180,12 @@ class UiTraceCollector:
                     state,
                     cooldown_s=self.config.action_cooldown_s,
                     stagnation_steps=stagnation_steps,
+                    failure_steps=failure_steps,
                     prefer_scroll_after_stagnation=self.config.prefer_scroll_after_stagnation,
                     min_action_area=self.config.min_action_area,
+                    allow_backtrack=self.config.allow_backtrack,
+                    backtrack_stagnation_threshold=self.config.backtrack_stagnation_threshold,
+                    backtrack_failure_threshold=self.config.backtrack_failure_threshold,
                 )
                 if action_index is None:
                     stop_reason = "no_usable_actions"
@@ -171,12 +194,14 @@ class UiTraceCollector:
                 action = state.observation.action_candidates[action_index]
                 action_key = action.metadata.get("action_key", action.signature)
                 logger.info(
-                    "trace=%04d step=%02d action=%s app=%s page=%s",
+                    "trace=%04d step=%02d action=%s app=%s page=%s stagnation=%d failures=%d",
                     trace_id,
                     step,
                     action_key,
                     state.context.bundle_name,
                     state.context.page_path,
+                    stagnation_steps,
+                    failure_steps,
                 )
                 self.policy.update(state, action)
                 success = self.adapter.execute_action(action)
@@ -199,15 +224,18 @@ class UiTraceCollector:
                     stop_reason = "left_target_app"
                 elif not success:
                     stagnation_steps += 1
-                    if stagnation_steps >= self.config.stagnant_limit:
+                    failure_steps += 1
+                    if failure_steps >= self.config.stagnant_limit:
                         stop_reason = "action_failed"
                 elif not assessment.effective_changed:
                     stagnation_steps += 1
+                    failure_steps = 0
                     if stagnation_steps >= self.config.stagnant_limit:
                         stop_reason = "stagnant"
                 else:
                     effective_changes += 1
                     stagnation_steps = 0
+                    failure_steps = 0
                     seen_states.add(next_state.observation.fingerprint)
 
                 screenshot_path = None
@@ -220,7 +248,7 @@ class UiTraceCollector:
                     Path(ui_path).write_text(json.dumps(next_state.hierarchy, ensure_ascii=False, indent=2), encoding="utf-8")
 
                 logger.info(
-                    "trace=%04d step=%02d success=%s effective_changed=%s reason=%s next_app=%s next_page=%s",
+                    "trace=%04d step=%02d success=%s effective_changed=%s reason=%s next_app=%s next_page=%s next_stagnation=%d next_failures=%d",
                     trace_id,
                     step,
                     success,
@@ -228,6 +256,8 @@ class UiTraceCollector:
                     assessment.reason,
                     next_state.context.bundle_name,
                     next_state.context.page_path,
+                    stagnation_steps,
+                    failure_steps,
                 )
                 self._write_step(handle, trace_id, step, state, action, success, next_state, assessment, stop_reason, screenshot_path, ui_path)
                 state = next_state
@@ -312,6 +342,8 @@ class UiTraceCollector:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Collect offline UI traces")
+    parser.add_argument("--config", help="Load runtime config from JSON file")
+    parser.add_argument("--save-config", help="Save resolved runtime config to JSON file")
     parser.add_argument("--mode", choices=("mock", "device"), default="mock")
     parser.add_argument("--bundle", help="Target HarmonyOS bundle name")
     parser.add_argument("--ability", help="Target HarmonyOS ability name")
@@ -329,6 +361,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
     from hmdriver2.driver import Driver
 
+    silence_logger_tree("hmdriver2")
     driver = Driver()
     return HmDriver2Adapter(
         driver=driver,
@@ -339,11 +372,14 @@ def build_device_adapter(args: argparse.Namespace) -> HmDriver2Adapter:
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
+    args = parse_args_with_json_config(build_arg_parser())
     configure_logging(args.log_level)
+    if args.save_config:
+        saved_path = save_args_to_json(args, args.save_config)
+        logger.info("saved collector config to %s", saved_path)
     if args.mode == "device" and not args.bundle:
         raise SystemExit("device mode requires --bundle")
-    encoder = PureGraphEncoder(GraphEncodingConfig(max_nodes=96, max_actions=24, include_back_action=False))
+    encoder = PureGraphEncoder(GraphEncodingConfig(max_nodes=96, max_actions=24, include_back_action=True))
     adapter: BaseUiAdapter = build_mock_adapter() if args.mode == "mock" else build_device_adapter(args)
     collector = UiTraceCollector(
         adapter,
@@ -365,4 +401,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

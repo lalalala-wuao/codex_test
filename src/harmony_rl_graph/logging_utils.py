@@ -20,3 +20,19 @@ def configure_logging(level: str = "INFO") -> None:
 
 def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
+
+
+def silence_logger_tree(prefix: str) -> None:
+    null_handler = logging.NullHandler()
+    candidate_names = {prefix}
+    candidate_names.update(
+        name
+        for name in logging.root.manager.loggerDict
+        if isinstance(name, str) and (name == prefix or name.startswith(prefix + "."))
+    )
+    for name in sorted(candidate_names):
+        logger = logging.getLogger(name)
+        logger.handlers.clear()
+        logger.addHandler(null_handler)
+        logger.propagate = False
+        logger.setLevel(logging.CRITICAL + 1)
