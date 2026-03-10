@@ -11,7 +11,7 @@ from .adapters import BaseUiAdapter
 from .graph_encoder import PureGraphEncoder
 from .graph_types import GraphObservation
 from .logging_utils import get_logger
-from .runtime_context import UiChangeAssessment, UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action
+from .runtime_context import UiChangeAssessment, UiChangeDetector, UiRuntimeState, build_runtime_state, looks_like_ad_action, looks_like_login_action, looks_like_share_action
 
 logger = get_logger(__name__)
 
@@ -31,7 +31,11 @@ class ExplorerConfig:
     stagnation_penalty: float = -0.4
     ineffective_change_penalty: float = -0.3
     failure_penalty: float = -0.7
-    back_penalty: float = -0.15
+    back_penalty: float = -0.35
+    back_exit_target_app_penalty: float = -12.0
+    back_selection_penalty: float = 0.45
+    back_stagnation_selection_bonus: float = 0.20
+    back_failure_selection_bonus: float = 0.35
     dead_end_penalty: float = -0.2
     exit_target_app_penalty: float = -2.5
     interaction_dim: int = 24
@@ -41,6 +45,10 @@ class ExplorerConfig:
     target_ability: str | None = None
     stop_on_back_only: bool = True
     block_ad_actions: bool = True
+    block_login_actions: bool = True
+    block_share_actions: bool = True
+    login_page_penalty: float = -8.0
+    share_surface_penalty: float = -6.0
     always_allow_back: bool = False
     backtrack_on_dead_end: bool = True
     backtrack_stagnation_threshold: int = 2
@@ -85,8 +93,8 @@ class OnlineGraphExplorer:
 
     def reset(self) -> GraphObservation:
         self.adapter.reset()
-        self._ensure_target_app()
         self.current_state = self._capture_state()
+        self.current_state = self._ensure_target_app_state(self.current_state)
         self.current_observation = self.current_state.observation
         self.last_stop_reason = None
         logger.info(
@@ -143,11 +151,8 @@ class OnlineGraphExplorer:
                 failure_steps,
             )
             success = self.adapter.execute_action(action)
-            current_app_after_action = self.adapter.current_app()
             next_state = self._capture_state()
             assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
-            if self.config.target_app and current_app_after_action not in {None, self.config.target_app}:
-                assessment = self.change_detector.assess(state, next_state, action, self.config.target_app)
             reward = self._reward(state, action_index, next_state, success, assessment)
             self._learn(feature, reward, next_state.observation)
             if assessment.effective_changed:
@@ -193,6 +198,8 @@ class OnlineGraphExplorer:
                         "effective_changed": assessment.effective_changed,
                         "change_reason": assessment.reason,
                         "left_target_app": assessment.left_target_app,
+                        "entered_login_page": assessment.entered_login_page,
+                        "entered_share_surface": assessment.entered_share_surface,
                         "available_actions": [a.metadata.get("action_key", a.signature) for a in state.observation.action_candidates],
                         "stagnation_steps": stagnation_steps,
                         "failure_steps": failure_steps,
@@ -205,6 +212,14 @@ class OnlineGraphExplorer:
             self.epsilon = max(self.config.epsilon_end, self.epsilon * self.config.epsilon_decay)
             if assessment.left_target_app:
                 self.last_stop_reason = "left_target_app"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
+                break
+            if assessment.entered_login_page:
+                self.last_stop_reason = "entered_login_page"
+                logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
+                break
+            if assessment.entered_share_surface:
+                self.last_stop_reason = "entered_share_surface"
                 logger.info("explorer stop step=%d reason=%s", step_index, self.last_stop_reason)
                 break
         if self.last_stop_reason is None:
@@ -224,46 +239,49 @@ class OnlineGraphExplorer:
             "target_app": self.config.target_app,
         }
 
-    def _ensure_target_app(self) -> None:
+    def _resolve_current_app(self, state: UiRuntimeState | None = None) -> str | None:
+        if state is not None and state.context.bundle_name:
+            return state.context.bundle_name
+        hierarchy = state.hierarchy if state is not None else None
+        try:
+            return self.adapter.current_app(hierarchy)
+        except TypeError:
+            return self.adapter.current_app()
+
+    def _ensure_target_app_state(self, state: UiRuntimeState) -> UiRuntimeState:
         if not self.config.target_app:
-            return
-        current_app = self.adapter.current_app()
+            return state
+        current_app = self._resolve_current_app(state)
         if current_app == self.config.target_app:
-            return
+            return state
         logger.info("current app is %s, reactivate target app %s", current_app, self.config.target_app)
         self.adapter.activate_app(self.config.target_app, self.config.target_ability)
+        return self._capture_state()
 
     def _candidate_indices(self, state: UiRuntimeState, stagnation_steps: int, failure_steps: int) -> list[int]:
         action_count = int(state.observation.action_mask.sum())
         indices = list(range(action_count))
         usable: list[int] = []
-        back_indices: list[int] = []
+        back_count = 0
+        screen_size = tuple(int(value) for value in state.observation.metadata.get("screen_size", (0, 0)))
         for index in indices:
             action = state.observation.action_candidates[index]
             if action.action_type == "back":
-                back_indices.append(index)
+                usable.append(index)
+                back_count += 1
                 continue
             if self.config.block_ad_actions and looks_like_ad_action(action, self.config.target_app):
                 continue
+            if self.config.block_login_actions and looks_like_login_action(action):
+                continue
+            if self.config.block_share_actions and looks_like_share_action(action, screen_size=screen_size):
+                continue
             usable.append(index)
-        allow_back = self._should_allow_back(usable, back_indices, stagnation_steps, failure_steps)
-        if allow_back and back_indices:
-            if not usable or stagnation_steps >= self.config.backtrack_stagnation_threshold or failure_steps >= self.config.backtrack_failure_threshold:
-                logger.info(
-                    "allowing forced backtracking app=%s page=%s usable=%d stagnation=%d failures=%d",
-                    state.context.bundle_name,
-                    state.context.page_path,
-                    len(usable),
-                    stagnation_steps,
-                    failure_steps,
-                )
-                return back_indices
-            return usable + back_indices
         logger.debug(
             "candidate actions total=%d usable=%d back=%d app=%s page=%s",
             action_count,
             len(usable),
-            len(back_indices),
+            back_count,
             state.context.bundle_name,
             state.context.page_path,
         )
@@ -289,16 +307,20 @@ class OnlineGraphExplorer:
         observation = state.observation
         q_values = self._q_values(observation)
         if self.rng.random() < self.epsilon:
-            selected = int(self.rng.choice(candidate_indices))
+            weights = []
+            for action_index in candidate_indices:
+                action = observation.action_candidates[action_index]
+                weight = 1.0
+                if action.action_type == "back":
+                    weight = 0.2 + 0.15 * stagnation_steps + 0.25 * failure_steps
+                weights.append(max(0.05, weight))
+            probs = np.asarray(weights, dtype=np.float64)
+            probs /= probs.sum()
+            selected = int(self.rng.choice(candidate_indices, p=probs))
             logger.debug("epsilon exploration selected action=%s", observation.action_candidates[selected].metadata.get("action_key", observation.action_candidates[selected].signature))
             return selected, q_values
 
-        back_indices = [i for i in candidate_indices if observation.action_candidates[i].action_type == "back"]
-        non_back = [i for i in candidate_indices if observation.action_candidates[i].action_type != "back"]
-        if back_indices and (not non_back or stagnation_steps >= self.config.backtrack_stagnation_threshold or failure_steps >= self.config.backtrack_failure_threshold):
-            return back_indices[0], q_values
-
-        ranked_indices = non_back or candidate_indices
+        ranked_indices = list(candidate_indices)
         non_scroll = [i for i in ranked_indices if not observation.action_candidates[i].action_type.startswith("scroll_")]
         ranked_indices = non_scroll or ranked_indices
         untried = [
@@ -315,6 +337,10 @@ class OnlineGraphExplorer:
             repeat_penalty = 0.6 * self.state_action_counts[key]
             bonus = self.config.unseen_action_bonus / math.sqrt(self.state_action_counts[key] + 1)
             score = float(q_values[action_index]) + bonus - repeat_penalty
+            if action.action_type == "back":
+                score -= self.config.back_selection_penalty
+                score += self.config.back_stagnation_selection_bonus * stagnation_steps
+                score += self.config.back_failure_selection_bonus * failure_steps
             if score > best_score:
                 best_score = score
                 best_index = action_index
@@ -363,9 +389,14 @@ class OnlineGraphExplorer:
         else:
             reward += self.config.stagnation_penalty
         reward += self.config.failure_penalty if not success else 0.0
-        reward += self.config.back_penalty if action.action_type == "back" else 0.0
+        if action.action_type == "back":
+            reward += self.config.back_penalty
+            if assessment.left_target_app:
+                reward += self.config.back_exit_target_app_penalty
         reward += self.config.dead_end_penalty if int(next_state.observation.action_mask.sum()) <= 0 else 0.0
         reward += self.config.exit_target_app_penalty if assessment.left_target_app else 0.0
+        reward += self.config.login_page_penalty if assessment.entered_login_page else 0.0
+        reward += self.config.share_surface_penalty if assessment.entered_share_surface else 0.0
         self.state_visit_counts[next_state.observation.fingerprint] += 1
         self.state_action_counts[sa_key] += 1
         self.transition_counts[transition_key] += 1
@@ -378,3 +409,4 @@ class OnlineGraphExplorer:
         next_q_values = self._q_values(next_observation)
         target = reward + self.config.discount * (float(next_q_values.max()) if len(next_q_values) else 0.0)
         self.weights += self.config.learning_rate * (target - prediction) * feature
+

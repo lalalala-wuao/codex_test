@@ -190,6 +190,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int, default=2688)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--enable-back", action="store_true", help="Always allow global back instead of conditional backtracking")
+    parser.add_argument("--allow-share-actions", action="store_true", help="Do not filter likely share buttons or share panels")
     parser.add_argument("--log-level", default="INFO", help="Python logging level")
     return parser
 
@@ -231,7 +232,7 @@ def main() -> None:
     explorer = OnlineGraphExplorer(
         adapter,
         encoder,
-        ExplorerConfig(max_steps=args.steps, seed=11, target_app=args.bundle, target_ability=args.ability, always_allow_back=args.enable_back),
+        ExplorerConfig(max_steps=args.steps, seed=11, target_app=args.bundle, target_ability=args.ability, always_allow_back=args.enable_back, block_share_actions=not args.allow_share_actions),
     )
     records = explorer.run(max_steps=args.steps)
     for record in records:
@@ -246,5 +247,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 

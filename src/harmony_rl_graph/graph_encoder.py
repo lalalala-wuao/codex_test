@@ -159,6 +159,7 @@ class PureGraphEncoder:
             "priority": action_priority(node, action_type),
             "resource_id": node.resource_id,
             "text": normalize_text(node.text),
+            "description": normalize_text(node.description),
             "bundle_name": node.bundle_name,
             "ability_name": node.ability_name,
             "page_path": node.page_path,
@@ -290,5 +291,6 @@ class PureGraphEncoder:
             "actions": sorted(action.metadata.get("template_key" if coarse else "action_key", action.signature) for action in actions),
         }
         return sha1(json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
 
 

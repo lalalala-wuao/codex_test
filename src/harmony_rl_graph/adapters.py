@@ -25,7 +25,7 @@ class BaseUiAdapter(ABC):
     def execute_action(self, action: ActionCandidate) -> bool:
         raise NotImplementedError
 
-    def current_app(self) -> str | None:
+    def current_app(self, hierarchy: dict[str, Any] | list[Any] | None = None) -> str | None:
         return None
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
@@ -102,7 +102,7 @@ class HmDriver2Adapter(BaseUiAdapter):
         self._screen_size = (1080, 2400)
         return self._screen_size
 
-    def current_app(self) -> str | None:
+    def current_app(self, hierarchy: dict[str, Any] | list[Any] | None = None) -> str | None:
         for attr_name in ("current_app", "current_bundle", "bundle_name", "package_name"):
             value = getattr(self.driver, attr_name, None)
             if isinstance(value, str) and value.strip():
@@ -115,8 +115,8 @@ class HmDriver2Adapter(BaseUiAdapter):
                     continue
                 if isinstance(result, str) and result.strip():
                     return result.strip()
-        hierarchy = self.capture_hierarchy()
-        context = extract_hierarchy_context(hierarchy)
+        hierarchy_payload = hierarchy if hierarchy is not None else self.capture_hierarchy()
+        context = extract_hierarchy_context(hierarchy_payload)
         return context.bundle_name or None
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:
@@ -257,6 +257,9 @@ class HmDriver2Adapter(BaseUiAdapter):
     def reset(self) -> None:
         if self.target_app:
             logger.info("reset adapter to target app bundle=%s ability=%s", self.target_app, self.target_ability)
+            stopped = self._call_driver_method("stop_app", (self.target_app,), retry_count=1)
+            if stopped:
+                time.sleep(min(self.settle_time, 0.6))
             self.activate_app(self.target_app, self.target_ability)
 
 
@@ -294,7 +297,7 @@ class MockUiAdapter(BaseUiAdapter):
     def screen_size(self) -> tuple[int, int]:
         return self._screen_size
 
-    def current_app(self) -> str | None:
+    def current_app(self, hierarchy: dict[str, Any] | list[Any] | None = None) -> str | None:
         return self.state_apps.get(self.current_state, self.app_id)
 
     def activate_app(self, app_id: str, ability_name: str | None = None) -> bool:

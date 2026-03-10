@@ -1,402 +1,300 @@
-﻿# 开发者快速上手指南
+# 开发者快速上手指南
 
 ## 1. 文档目标
 
-本文档面向第一次接触本项目的开发者，重点解决两个问题：
+本文档面向第一次接触本项目的开发者，重点回答三个问题：
 
 1. 如何在真实 HarmonyOS 设备上运行离线 UI trace 收集器。
 2. 如何阅读和分析收集器输出的数据文件。
+3. 如何使用已有 trace 直接启动离线训练并查看可视化结果。
 
-如果你想先理解系统原理，请先阅读 [technical_report_zh.md](D:/desktop/graduate/codex_test/docs/technical_report_zh.md)。
+如果你想先理解系统原理，请先阅读 [technical_report_zh.md](D:/desktop/graduate/codex_test/docs/technical_report_zh.md) 和 [model_framework_zh.md](D:/desktop/graduate/codex_test/docs/model_framework_zh.md)。
 
 ## 2. 运行前准备
 
-### 2.1 代码位置
+项目主目录为：[codex_test](D:/desktop/graduate/codex_test)
 
-项目主目录为：
+核心源码目录为：[src/harmony_rl_graph](D:/desktop/graduate/codex_test/src/harmony_rl_graph)
 
-- [codex_test](D:/desktop/graduate/codex_test)
+建议先确认以下条件：
 
-核心源码目录：
+- Python 3.11 或更高版本。
+- 已安装项目依赖。
+- 已安装并可连接设备的 `hmdriver2`。
+- 目标 HarmonyOS 应用已经安装。
+- 你知道目标应用的 `bundleName`，必要时也知道 `abilityName`。
 
-- [src/harmony_rl_graph](D:/desktop/graduate/codex_test/src/harmony_rl_graph)
-
-### 2.2 Python 环境
-
-确保当前环境满足：
-
-- Python 3.11 或更高
-- 已安装项目依赖
-- 已安装 `hmdriver2`
-
-本项目本地测试使用方式为：
+本地逻辑层建议先跑：
 
 ```powershell
 python --version
 pytest -q
 ```
 
-如果 `pytest -q` 能通过，说明本地逻辑层和 mock 环境至少是正常的。
-
-### 2.3 设备与 `hmdriver2`
-
-真实设备运行需要满足：
-
-- HarmonyOS 真机已连接。
-- `hdc` 可正常使用。
-- `hmdriver2` 可正常连接设备。
-- 目标应用已安装。
-- 你知道目标应用的 `bundleName`，必要时还需要知道 `abilityName`。
+如果 `pytest -q` 能通过，说明 mock 环境和主要逻辑至少是联通的。
 
 ## 3. 先确认目标应用信息
 
-运行 collector 之前，最重要的是确认目标应用的 `bundleName`。
-
-本项目当前真机模式要求你显式传入：
+真机运行前，最重要的是确认目标应用的 `bundleName`。当前真机模式要求显式传入：
 
 - `--bundle`
 - 可选 `--ability`
 
-例如，如果目标应用是百度，其真实样例中可见的 bundle 为：
+例如在当前真实样例里，主应用 bundle 为：
 
 - `com.baidu.baiduapp`
 
-如果你不传 `--bundle`，真机模式会直接报错退出，因为系统无法判断何时离开目标应用。
+如果不传 `--bundle`，系统无法判断什么时候离开目标应用，因此会直接报错退出。
 
 ## 4. 真机运行离线采集器
 
-### 4.1 最小运行命令
+### 4.1 最小命令
 
 ```powershell
 $env:PYTHONPATH="src"
 python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --steps 20 --traces 3 --out trace_output --save-ui-json
 ```
 
-### 4.2 带 ability 的推荐命令
+### 4.2 推荐命令
 
 ```powershell
 $env:PYTHONPATH="src"
-python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 30 --traces 10 --out trace_output --save-ui-json
+python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 30 --traces 10 --out trace_output --save-ui-json --save-training-data
 ```
 
 ### 4.3 如果还想保存截图
 
 ```powershell
 $env:PYTHONPATH="src"
-python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 30 --traces 10 --out trace_output --save-ui-json --save-screenshot
+python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 30 --traces 10 --out trace_output --save-ui-json --save-screenshot --save-training-data
 ```
 
-### 4.4 参数说明
+## 5. 关键参数说明
 
-- `--mode device`
-  - 使用真实设备模式。
-- `--bundle`
-  - 指定目标应用 bundle，系统会据此判断是否离开目标应用。
-- `--ability`
-  - 可选，若适配器支持，会用于重新拉起目标应用。
 - `--steps`
-  - 每条 trace 最大步数。
+  - 每条 trace 的最大步数。
 - `--traces`
-  - 总共采集多少条 trace。
-- `--out`
-  - 输出目录。
+  - 需要得到多少条有效 trace。
 - `--save-ui-json`
-  - 对有效新状态保存原始 hierarchy JSON。
-- `--save-screenshot`
-  - 对有效新状态保存截图。
+  - 对有效新状态保存 UI JSON。
+- `--save-training-data`
+  - 导出 `transitions.jsonl`，并默认保存每一步的原始 `before/after` UI JSON。
+- `--min-valid-steps`
+  - 显式指定一条 trace 至少多少步才算有效。
+- `--min-valid-steps-ratio`
+  - 如果不显式指定最小步数，则按 `ceil(max_steps_per_trace * ratio)` 计算，默认 `0.9`。
+- `--keep-invalid-traces`
+  - 将过短的 trace 保留到 `discarded_traces/`，方便后续分析。
+- `--log-level`
+  - 设置运行日志级别，建议调试时用 `INFO` 或 `DEBUG`。
 
-## 5. 运行时发生了什么
+## 6. 运行时发生了什么
 
 每条 trace 的流程如下：
 
-1. collector 重置环境并尝试保证当前在目标应用中。
-2. 抓取当前 hierarchy。
-3. 将 hierarchy 编码成图状态。
-4. 基于覆盖引导式启发式策略选择一个动作。
-5. 执行动作。
-6. 立即检查当前前台 app 是否还是目标应用。
-7. 再次抓取 hierarchy。
-8. 判断这一步是否带来了“有效变化”。
-9. 写入 `steps.jsonl`。
-10. 若离开目标应用、连续失败或连续无效变化过多，则终止当前 trace。
+1. collector 调用 adapter 执行 reset。
+2. `HmDriver2Adapter.reset()` 会先 `stop_app(target_app)`，再 `start_app(target_app)`。
+3. 系统抓取当前 hierarchy。
+4. hierarchy 被编码为图状态，并生成动作候选。
+5. 系统过滤明显广告动作和系统动作。
+6. 采集策略选择一个动作执行。
+7. 系统抓取动作后的 hierarchy。
+8. 系统判断是否发生了有效 UI 变化。
+9. 系统判断是否仍停留在目标应用中。
+10. 系统将该 step 写入 `steps.jsonl`，并在需要时写入 `transitions.jsonl`、截图和原始 UI JSON。
+11. 若离开目标应用、连续失败或连续无效变化过多，则终止当前 trace。
+12. 若这条 trace 步数低于最小有效阈值，则该 trace 作废并重新采集。
 
-## 6. 输出目录怎么看
+## 7. 输出目录怎么看
 
-假设你的输出目录是 `trace_output`，那么运行后会看到类似结构：
+假设输出目录是 `trace_output`，典型结构如下：
 
 ```text
 trace_output/
   trace_0000/
     steps.jsonl
+    transitions.jsonl
     ui/
-      step_0000.json
-      step_0003.json
+      step_0000_before.json
+      step_0000_after.json
+      step_0001_before.json
+      step_0001_after.json
     screens/
       step_0000.png
-      step_0003.png
-  trace_0001/
-    steps.jsonl
+  discarded_traces/
+    trace_0000_时间戳/
 ```
 
 字段意义如下：
 
 - `trace_0000`
-  - 第 0 条 trace。
+  - 第 0 条有效 trace。
 - `steps.jsonl`
   - 该 trace 每一步的主记录文件。
-- `ui/step_0003.json`
-  - 第 3 步产生有效新状态时保存的原始 hierarchy。
-- `screens/step_0003.png`
-  - 第 3 步保存的截图。
+- `transitions.jsonl`
+  - 供 BC 或 DQfD 训练使用的转移样本。
+- `ui/step_0000_before.json`
+  - 第 0 步动作前的原始 hierarchy。
+- `ui/step_0000_after.json`
+  - 第 0 步动作后的原始 hierarchy。
+- `screens/step_0000.png`
+  - 第 0 步保存的截图。
+- `discarded_traces/`
+  - 仅在开启 `--keep-invalid-traces` 时保留的无效短 trace 目录。
 
-## 7. `steps.jsonl` 怎么看
+## 8. `steps.jsonl` 怎么看
 
-`steps.jsonl` 每一行都是一个 JSON 对象，对应一步交互。
-
-建议重点看这些字段。
-
-### 7.1 基础字段
+`steps.jsonl` 每一行都是一个 JSON 对象，对应一步交互。优先关注这些字段：
 
 - `trace_id`
-  - 当前属于哪条 trace。
 - `step`
-  - 当前是这条 trace 的第几步。
-- `timestamp`
-  - 记录写入时间。
-
-### 7.2 动作前页面字段
-
-- `app_before`
-  - 动作执行前的主 bundle。
-- `page_before`
-  - 动作执行前的页面路径。
-- `fingerprint_before`
-  - 动作前严格指纹。
-- `coarse_fingerprint_before`
-  - 动作前粗粒度指纹。
-
-### 7.3 动作字段
-
 - `action_type`
-  - 动作类型，如 `tap`、`scroll_down`。
 - `action_key`
-  - 动作名，如 `tap:search-box`。
-- `action_metadata`
-  - 详细动作信息。
-
-如果你在分析“脚本到底点了哪里”，最重要的就是 `action_key` 和 `action_metadata`。
-
-### 7.4 执行结果字段
-
-- `success`
-  - 动作是否成功执行。
-- `stop_reason`
-  - 当前 trace 的停止原因。
-- `screenshot_path`
-  - 如果本步保存了截图，这里会给出路径。
-- `ui_path`
-  - 如果本步保存了 hierarchy，这里会给出路径。
-
-### 7.5 动作后页面字段
-
-- `app_after`
-  - 动作后的主 bundle。
-- `page_after`
-  - 动作后的页面路径。
-- `fingerprint_after`
-  - 动作后严格指纹。
-- `coarse_fingerprint_after`
-  - 动作后粗粒度指纹。
-
-### 7.6 变化判定字段
-
+- `app_before` / `page_before`
+- `app_after` / `page_after`
+- `fingerprint_before` / `fingerprint_after`
+- `coarse_fingerprint_before` / `coarse_fingerprint_after`
 - `raw_changed`
-  - 原始严格指纹是否发生变化。
-- `effective_changed`
-  - 是否发生有效变化。
-- `change_reason`
-  - 有效变化判定原因。
-- `left_target_app`
-  - 是否离开了目标应用。
-- `action_jaccard`
-  - 动作前后动作集合相似度。
-- `node_jaccard`
-  - 动作前后节点模板集合相似度。
-- `new_action_count`
-  - 新增动作数量。
-- `new_node_count`
-  - 新增节点模板数量。
-
-## 8. 如何快速判断这条 trace 质量好不好
-
-看 `steps.jsonl` 时，建议优先关注以下指标。
-
-### 8.1 看是否一直停留在目标应用
-
-重点字段：
-
-- `app_before`
-- `app_after`
-- `left_target_app`
-- `stop_reason`
-
-如果频繁出现：
-
-- `left_target_app = true`
-- `stop_reason = left_target_app`
-
-说明当前应用中仍然存在较多广告位、跨应用推广位，或者你的广告过滤规则还不够严格。
-
-### 8.2 看是否产生了有效变化
-
-重点字段：
-
 - `effective_changed`
 - `change_reason`
-- `new_action_count`
-- `new_node_count`
-
-如果多数步都是：
-
-- `effective_changed = false`
-- `change_reason = no_effective_change`
-
-说明当前动作选择策略还在做大量低价值点击，需要进一步收紧动作过滤或提升滚动优先级。
-
-### 8.3 看是否陷入停滞
-
-重点字段：
-
-- `stop_reason = stagnant`
-- `success = false`
-- `effective_changed = false`
-
-如果很多 trace 都以 `stagnant` 结束，通常说明：
-
-- 当前页面控件重复度高。
-- 滚动没有带来新内容。
-- 目标应用内有大量伪点击目标。
-
-### 8.4 看有效状态数量
-
-collector 结束后会打印每条 trace 的 summary，例如：
-
-```python
-{'trace_id': 0, 'steps': 20, 'unique_states': 8, 'effective_changes': 6, 'stop_reason': 'max_steps', 'target_app': 'com.example.app'}
-```
-
-这里建议重点看：
-
-- `unique_states`
-- `effective_changes`
+- `left_target_app`
+- `ui_before_path`
+- `ui_after_path`
 - `stop_reason`
 
-如果 `unique_states` 很低，说明状态覆盖不足；如果 `effective_changes` 很低，说明大部分动作没有带来真正的新页面结构。
+建议优先看：
 
-## 9. 常见停止原因如何解释
+1. `left_target_app` 是否频繁为 `true`。
+2. `raw_changed = true` 但 `effective_changed = false` 的比例。
+3. `change_reason` 是否大量重复。
+4. 触发跳出应用前的 `action_key` 是什么。
 
-### `max_steps`
+## 9. `transitions.jsonl` 怎么看
 
-说明 trace 正常跑满了设定步数，没有提前触发终止条件。
+每一行表示一次 `(s, a, r, s')` 转移，重点字段包括：
 
-### `no_usable_actions`
+- `reward`
+- `reward_components`
+- `state.state_vector`
+- `state.action_features`
+- `state.action_mask`
+- `state.action_keys`
+- `state.node_features`（如果启用图张量导出）
+- `metadata.action_type`
+- `metadata.action_key`
+- `metadata.success`
+- `metadata.effective_changed`
+- `metadata.left_target_app`
+- `metadata.state_ui_path`
+- `metadata.next_state_ui_path`
 
-说明过滤后已经没有可用动作。
+如果后续你要重新设计图特征生成方式，最关键的就是保留这些 `before/after` 原始 UI JSON，这样不需要重新真机采集。
 
-可能原因：
+## 10. 短 trace 过滤与重采
 
-- 当前页面动作全被判定为广告或系统动作。
-- 当前页面确实没有可交互控件。
-- 解析器没有正确识别出可交互节点。
+当前 collector 默认要求一条有效 trace 至少满足：
 
-### `left_target_app`
+- `min_valid_steps = ceil(max_steps_per_trace * 0.9)`
 
-说明动作后前台应用或 hierarchy 主 bundle 不再属于目标应用。
+例如当 `--steps 30` 时，默认至少需要 27 步，这条 trace 才会被算作有效样本。短于阈值的 trace 会被丢弃并重新采集，不计入最终 `--traces`。
 
-这是最重要的广告/跳转风险信号。
+如果你正在调试阶段，建议：
 
-### `action_failed`
+- 初次联调时先把 `--steps` 设小一些。
+- 如果想查看被丢弃的 trace，打开 `--keep-invalid-traces`。
+- 如果某个应用本身路径很短，可以显式下调 `--min-valid-steps`。
 
-说明连续多次动作失败，collector 判定当前 trace 已不具备继续采集价值。
+## 11. 训练快速入门
 
-### `stagnant`
-
-说明连续多次动作没有带来有效变化，trace 陷入停滞。
-
-## 10. 如何手工排查问题
-
-### 10.1 如果 collector 一启动就没动作
-
-先检查：
-
-- 目标 app 是否真的在前台。
-- `bundleName` 是否传对。
-- 设备上的 `dump_hierarchy()` 输出里，节点是否确实含有 `clickable/scrollable` 信息。
-
-你可以直接分析真实 hierarchy：
-
-```powershell
-$env:PYTHONPATH="src"
-python -c "import json; from pathlib import Path; from harmony_rl_graph.graph_state import PureGraphEncoder, GraphEncodingConfig; h=json.loads(Path('docs/data.json').read_text(encoding='utf-8')); obs=PureGraphEncoder(GraphEncodingConfig(max_nodes=96,max_actions=24)).encode(h,(1216,2688)); print(obs.metadata); print([a.metadata.get('action_key') for a in obs.action_candidates])"
-```
-
-### 10.2 如果一直跳出应用
-
-检查：
-
-- `steps.jsonl` 中触发跳转前的 `action_key` 是什么。
-- 该动作的 `action_metadata.bundle_name` 是否为空或异常。
-- 是否需要把某类控件 id、关键词加入广告过滤黑名单。
-
-### 10.3 如果变化很多但多数无效
-
-检查：
-
-- `raw_changed = true` 但 `effective_changed = false` 的比例。
-- `change_reason` 是否大量为 `no_effective_change`。
-- 是否存在频繁焦点变化、按钮状态变化、动态文本刷新等情况。
-
-## 11. 推荐的真机调试顺序
-
-建议按以下顺序调试。
-
-1. 先跑 mock 模式，确认 collector 流程正常。
-2. 再用真实 `dump_hierarchy()` 样本检查 action 候选是否合理。
-3. 在真机上先用较小步数运行：
+如果你已经用 collector 采集到 trace，并且开启了 `--save-training-data`，可以直接运行行为克隆：
 
 ```powershell
 $env:PYTHONPATH="src"
-python -m harmony_rl_graph.trace_collector --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 5 --traces 1 --out trace_debug --save-ui-json
+& "D:\anaconda\envs\pytorch\python.exe" -m harmony_rl_graph.train --input trace_output --out artifacts/train_run --algo bc
 ```
 
-4. 打开 `trace_debug/trace_0000/steps.jsonl` 手工检查每一步。
-5. 确认没有频繁离开应用后，再扩大 `steps` 和 `traces`。
-
-## 12. 在线探索器怎么跑
-
-如果你不是要收集离线数据，而是要看在线探索效果，可以运行：
+如果样本中包含图张量字段，可以继续运行 DQfD 图编码模式：
 
 ```powershell
 $env:PYTHONPATH="src"
-python -m harmony_rl_graph.demo --mode device --bundle 你的bundle名 --ability 你的ability名 --steps 20
+& "D:\anaconda\envs\pytorch\python.exe" -m harmony_rl_graph.train --input trace_output --out artifacts/train_run --algo dqfd --use-graph-encoder
 ```
 
-在线探索的输出更适合看策略行为，例如：
+## 12. 如何理解 DQfD loss 飙升
 
-- 当前选了什么动作
-- 奖励是多少
-- 是否发生了有效变化
-- 是否离开目标应用
+如果你看到 `loss_total` 上升，先不要只看总 loss，而是拆开看：
 
-而离线 collector 更适合长时间采集并落盘供后续分析。
+- `loss_bc` 是否基本稳定。
+- `loss_margin` 是否基本稳定。
+- `loss_td` 是否显著抬升。
 
-## 13. 当前最重要的两个调参方向
+在当前任务里，最常见的真正问题是 `loss_td`。这通常意味着离线 Q 学习的 bootstrapping 不稳定，而不是行为克隆分支彻底失效。造成它的常见原因包括：
 
-如果你后面要继续改 collector，最值得优先调整的是：
+- 有效 trace 数量太少。
+- 过短 trace 太多，样本信息量不足。
+- 图编码器随机初始化，前期 Q 值噪声大。
+- DQfD 从一开始就做 TD 更新，过早放大错误目标值。
 
-1. 广告过滤规则。
-   - 直接影响是否跳出目标应用。
-2. 有效变化判定阈值。
-   - 直接影响离线数据的质量。
+## 13. 当前已经加入的稳定化措施
 
-如果这两个部分稳定下来，后续不管是继续做启发式覆盖采集，还是切到强化学习，都可以复用同一套底层图状态编码和日志格式。
+当前代码默认已经加入：
+
+- BC warm-start
+- 更小的学习率 `1e-4`
+- 更慢的 target update `32`
+- Huber TD loss
+- reward clip 和 priority clip
+- 短 trace 作废重采
+
+如果你观察到 `loss_td` 仍然偏大，建议优先按这个顺序排查：
+
+1. 先跑 `--algo bc`，确认当前数据不是完全不可学。
+2. 提高 `--bc-pretrain-steps`，让策略先学动作模仿，再做 TD 更新。
+3. 降低 `--learning-rate`，或暂时先关闭 `--use-graph-encoder`。
+4. 先扩大有效 trace 数量，再重新训练。
+
+## 14. 训练输出怎么看
+
+训练结束后，重点看这些文件：
+
+- `artifacts/train_run/metrics.jsonl`
+- `artifacts/train_run/checkpoint.pt`
+- `artifacts/train_run/plots/summary.json`
+- `artifacts/train_run/plots/training_dashboard.html`
+- `artifacts/train_run/plots/losses.png`
+- `artifacts/train_run/plots/losses_smoothed.png`
+- `artifacts/train_run/plots/training_signals.png`
+
+其中：
+
+- `training_dashboard.html`
+  - 适合快速总览训练是否稳定。
+- `losses_smoothed.png`
+  - 适合观察总 loss、TD loss、BC loss、margin loss 的整体趋势。
+- `training_signals.png`
+  - 适合观察 `td_error_mean`、`priority_mean`、buffer size 等训练信号。
+
+## 15. 推荐的调试顺序
+
+建议按以下顺序进行：
+
+1. 先跑 mock 模式，确认 collector 和训练链路联通。
+2. 再用真实 `dump_hierarchy()` 样本检查动作候选是否合理。
+3. 在真机上先用较小步数运行一条 trace。
+4. 手工检查 `steps.jsonl` 和对应的 `before/after` UI JSON。
+5. 确认不再频繁离开应用后，再扩大 `steps` 和 `traces`。
+6. 先跑 BC，再切 DQfD。
+## 16. 采集链路优化说明
+
+当前 collector 已做三项重要优化：
+
+1. 每个 step 只保留两次必要的 hierarchy 抓取。
+   - 一次在动作前。
+   - 一次在动作后。
+2. 目标应用判断优先使用 hierarchy 里解析出的 `bundleName`。
+   - 不再在每步额外做一次 `current_app()` 查询。
+3. `--save-training-data` 默认采用延迟预处理。
+   - 采集时先保存 raw transition 和 `before/after` 原始 UI JSON。
+   - 训练前再自动生成 `state_vector`、`action_features` 和图张量缓存。
+
+如果你后续想对编码器做实验，建议保持默认延迟预处理；如果你只是临时兼容旧脚本，再使用 `--eager-training-encoding`。
